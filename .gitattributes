@@ -1,0 +1,2 @@
+# Keep LF everywhere: the shell scripts and the packed UI must not get CRLF on checkout.
+* text=auto eol=lf
