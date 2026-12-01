@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Differ</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="app">
+  <header id="titlebar">
+    <button class="tb-logo" id="appMenuBtn" title="Menu"></button>
+    <div id="tabs"></div>
+    <button class="tb-icon" id="newTabBtn" title="New comparison (Ctrl+T)"></button>
+    <div class="tb-space"></div>
+    <button class="tb-icon" id="prefsBtn" title="Preferences (Ctrl+,)"></button>
+    <div class="wc-group">
+      <button class="wc" id="wcMin" title="Minimize"></button>
+      <button class="wc" id="wcMax" title="Maximize"></button>
+      <button class="wc close" id="wcClose" title="Close"></button>
+    </div>
+    <div class="rs rs-t"></div>
+    <div class="rs rs-tl"></div>
+    <div class="rs rs-tr"></div>
+  </header>
+  <main id="main"></main>
+</div>
+<div id="layer"></div>
+<div id="toasts"></div>
+<div id="print-root"></div>
+<script src="boot.js"></script>
+<script src="diff.js"></script>
+<script src="highlight.js"></script>
+<script src="core.js"></script>
+<script src="editor.js"></script>
+<script src="diffview.js"></script>
+<script src="merge.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
