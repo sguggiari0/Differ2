@@ -696,6 +696,30 @@
     }
 
     // ---------------------------------------------------------------- patch
+    section('found by review');
+    {
+      // a changed part of a word must not take the unchanged rest of the line with it
+      const d = D.inlineDiff('test_v1_a = compute(x)', 'test_v22_a = compute(x)', 'smart', null);
+      ok(same(Array.from(d.l), [6, 7]) && same(Array.from(d.r), [6, 8]), 'inline: only the changed part of a word is marked', Array.from(d.l) + ' / ' + Array.from(d.r));
+      ok(D.transforms.formatJson('{"b":2,"__proto__":{"a":1}}') === '{\n  "__proto__": {\n    "a": 1\n  },\n  "b": 2\n}\n', 'format JSON keeps a "__proto__" key');
+      ok(D.transforms.joinLines('  a  \n\n b\r\nc ') === 'a b c', 'join lines');
+      // a custom rule sees the same text for the line key and for the inline mask
+      const prep = D.makePrep({ ignoreQuotes: true, ignoreRules: ['/"[^"]*"/'] });
+      const curly = 'say “hello” now', other = 'say “bye” now';
+      const inl = prep.inline(curly);
+      ok(prep.key(curly) === prep.key(other) && inl.mask && inl.mask[4] === 1 && inl.mask[10] === 1 && inl.mask[0] === 0, 'ignore rule after quote normalisation masks the same text it removes from the key');
+      // a very lopsided block (few lines against very many) still pairs lines in order
+      const few = Array.from({ length: 60 }, (_, i) => 'alpha' + String.fromCharCode(97 + (i % 26)) + 'q'.repeat(i % 7));
+      const many = Array.from({ length: 16000 }, (_, i) => 'omega' + String.fromCharCode(97 + (i % 26)) + 'z'.repeat(i % 11) + i.toString(36).replace(/\d/g, 'k'));
+      const res = D.diffLines(few, many, {});
+      let lastL = -1, lastR = -1, ordered = true, nl = 0, nr = 0;
+      for (let r = 0; r < res.rows; r++) {
+        if (res.li[r] !== -1) { if (res.li[r] !== lastL + 1) ordered = false; lastL = res.li[r]; nl++; }
+        if (res.ri[r] !== -1) { if (res.ri[r] !== lastR + 1) ordered = false; lastR = res.ri[r]; nr++; }
+      }
+      ok(ordered && nl === few.length && nr === many.length, 'lopsided block: every line appears once, in order', nl + ' / ' + nr);
+    }
+
     section('unifiedPatch round trip');
     function applyPatch(L, patch) {
       const out = [];

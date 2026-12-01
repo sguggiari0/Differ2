@@ -241,7 +241,8 @@ const Highlighter = (() => {
       i = end;
     }
     const seg = line.slice(0, to);
-    const re = /\/\*|\/\/.*$|"(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?|@[\w-]+|#[\da-fA-F]{3,8}\b|!important|-?\d*\.?\d+(?:%|[a-zA-Z]+)?|[\w-]+(?=\s*:(?!:))|[\w-]+(?=\()|\$[\w-]+|--[\w-]+/g;
+    // "//" starts a comment (scss, less) unless it is part of a URL
+    const re = /\/\*|(?<![:(\w])\/\/.*$|"(?:[^"\\]|\\.)*"?|'(?:[^'\\]|\\.)*'?|@[\w-]+|#[\da-fA-F]{3,8}\b|!important|-?\d*\.?\d+(?:%|[a-zA-Z]+)?|[\w-]+(?=\s*:(?!:))|[\w-]+(?=\()|\$[\w-]+|--[\w-]+/g;
     re.lastIndex = i;
     let m;
     while ((m = re.exec(seg)) !== null) {
@@ -452,7 +453,7 @@ const Highlighter = (() => {
   function byName(filename) {
     if (!filename) return null;
     const base = filename.replace(/^.*[\\/]/, '').toLowerCase();
-    if (base in BY_NAME) return BY_NAME[base];
+    if (Object.prototype.hasOwnProperty.call(BY_NAME, base)) return BY_NAME[base];
     if (base.startsWith('dockerfile')) return 'dockerfile';
     const dot = base.lastIndexOf('.');
     if (dot <= 0) return null;
@@ -466,7 +467,7 @@ const Highlighter = (() => {
     const head = text.slice(0, 6000);
     const first = head.trimStart();
     if (!first) return null;
-    const sh = /^#!.*?\b(python|node|deno|bash|zsh|sh|ruby|perl|lua|pwsh)\b/.exec(first);
+    const sh = /^#!.*?\b(python|node|deno|bash|zsh|sh|ruby|perl|lua|pwsh)[\d.]*(?![\w-])/.exec(first);
     if (sh) return { python: 'python', node: 'javascript', deno: 'typescript', bash: 'shell', zsh: 'shell', sh: 'shell', ruby: 'ruby', perl: 'perl', lua: 'lua', pwsh: 'powershell' }[sh[1]];
     if (first.startsWith('<?php')) return 'php';
     if (first.startsWith('<?xml')) return 'xml';

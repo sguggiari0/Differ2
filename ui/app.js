@@ -32,21 +32,25 @@ const Engine = {
       if (c) c.rej(new Error('The comparison engine stopped unexpectedly'));
     };
   },
-  compute(left, right, opts) {
+  // `owner` is whoever asks (a tab). A newer request of the same owner supersedes
+  // its request in flight; a request of another owner waits for its turn, so one
+  // tab never throws away the comparison another one is waiting for.
+  compute(left, right, opts, owner) {
     if (!this.worker) return Promise.resolve().then(() => DiffEngine.compute(left, right, opts));
+    if (this.cur && this.cur.owner !== owner) return this.cur.settled.then(() => this.compute(left, right, opts, owner));
     if (this.cur) {
-      // a newer request supersedes the one in flight
       const c = this.cur;
       this.cur = null;
       this.worker.terminate();
       this.spawn();
       c.rej(new Error('cancelled'));
     }
-    return new Promise((res, rej) => {
-      const id = ++this.seq;
-      this.cur = { id, res, rej };
-      this.worker.postMessage({ id, left, right, opts });
-    });
+    const cur = { id: ++this.seq, owner };
+    const p = new Promise((res, rej) => { cur.res = res; cur.rej = rej; });
+    cur.settled = p.then(() => {}, () => {});
+    this.cur = cur;
+    this.worker.postMessage({ id: cur.id, left, right, opts });
+    return p;
   },
 };
 
@@ -74,7 +78,11 @@ function applyLaunchOpts(tab, o) {
   if (typeof o.hideUnchanged === 'boolean') t.hideUnchanged = o.hideUnchanged;
   if (typeof o.ignoreWhitespace === 'boolean') t.ignoreWhitespace = o.ignoreWhitespace;
   if (typeof o.ignoreCase === 'boolean') t.ignoreCase = o.ignoreCase;
-  if (typeof o.algorithm === 'string') { t.algorithm = o.algorithm.toLowerCase(); fixOpts(t); }
+  // an unknown name leaves the algorithm as it is
+  if (typeof o.algorithm === 'string') {
+    const id = o.algorithm.toLowerCase() === 'minimal' ? 'lcs' : o.algorithm.toLowerCase();
+    if (DiffEngine.ALGORITHMS.some((x) => x.id === id)) t.algorithm = id;
+  }
   if (typeof o.precision === 'string' && ['smart', 'word', 'char'].includes(o.precision.toLowerCase())) t.precision = o.precision.toLowerCase();
   if (Number.isInteger(o.context) && o.context >= 0) t.context = Math.min(o.context, 1000);
   if (typeof o.title === 'string' && o.title) tab.label = o.title;
@@ -96,6 +104,13 @@ function diffOpts(o) {
 // Options saved by earlier versions: "minimal" used to name what is now "lcs".
 function fixOpts(o) {
   if (o.algorithm === 'minimal' || !DiffEngine.ALGORITHMS.some((x) => x.id === o.algorithm)) o.algorithm = o.algorithm === 'minimal' ? 'lcs' : 'smart';
+  // anything else that is not a valid value (stored by another version, or damaged) goes back to its default
+  if (o.layout !== 'split' && o.layout !== 'unified') o.layout = 'split';
+  if (!['smart', 'word', 'char'].includes(o.precision)) o.precision = 'smart';
+  if (typeof o.syntax !== 'string') o.syntax = 'auto';
+  if (!Array.isArray(o.ignoreRules)) o.ignoreRules = [];
+  o.ignoreRules = o.ignoreRules.filter((x) => typeof x === 'string');
+  if (!(Number.isInteger(o.context) && o.context >= 0)) o.context = null;
   return o;
 }
 function ignoreCount(o) {
@@ -152,7 +167,7 @@ async function runDiff(tab, o) {
   }, 250);
   let res;
   try {
-    res = await Engine.compute(left, right, opts);
+    res = await Engine.compute(left, right, opts, tab);
   } catch (e) {
     if (tab.runToken === token) {
       tab.computing = false;
@@ -165,6 +180,7 @@ async function runDiff(tab, o) {
   tab.L = DiffEngine.splitLines(left).lines;
   tab.R = DiffEngine.splitLines(right).lines;
   tab.res = res;
+  tab.srcL = left; tab.srcR = right;   // the texts this result describes
   tab.prep = DiffEngine.makePrep(opts);
   resolveSyntax(tab);
   const nb = res.blocks.length / 6;
@@ -179,10 +195,8 @@ const History = {
   async load() { this.list = (await KV.get('hist-index')) || []; },
   sig(l, r) {
     let hsh = 2166136261 ^ l.length;
-    const mix = (s) => {
-      const step = Math.max(1, Math.floor(s.length / 4000));
-      for (let i = 0; i < s.length; i += step) hsh = Math.imul(hsh ^ s.charCodeAt(i), 16777619);
-    };
+    // every character counts: two texts that differ in one digit are two entries
+    const mix = (s) => { for (let i = 0; i < s.length; i++) hsh = Math.imul(hsh ^ s.charCodeAt(i), 16777619); };
     mix(l);
     hsh = Math.imul(hsh ^ r.length, 16777619);
     mix(r);
@@ -238,6 +252,7 @@ const Session = {
       const t = newTab();
       Object.assign(t.left, st.left);
       Object.assign(t.right, st.right);
+      if (typeof t.left.text !== 'string' || typeof t.right.text !== 'string') continue;
       fixOpts(Object.assign(t.opts, st.opts || {}));
       t.opts.realtime = false;
       t.view = st.view === 'result' ? 'result' : 'input';
@@ -294,7 +309,14 @@ async function openInto(tab, side) {
 }
 
 // Opens one or two files: two files become a ready-made comparison.
-async function openPaths(paths, launch) {
+let openQueue = Promise.resolve();
+function openPaths(paths, launch) {
+  // one after the other: the "is the current tab empty" test below must not be
+  // made while an earlier open is still reading its files into that tab
+  openQueue = openQueue.then(() => openPathsNow(paths, launch)).catch(() => {});
+  return openQueue;
+}
+async function openPathsNow(paths, launch) {
   if (!paths || !paths.length) return;
   let tab = App.active;
   const empty = tab && tab.kind === 'diff' && !tab.left.text && !tab.right.text;
@@ -308,7 +330,8 @@ async function openPaths(paths, launch) {
   Session.save();
 }
 History.addWhenReady = (tab) => {
-  const wait = () => { if (tab.res && !tab.computing) History.add(tab); else if (App.tabs.includes(tab)) setTimeout(wait, 150); };
+  let tries = 0;
+  const wait = () => { if (tab.res && !tab.computing) History.add(tab); else if (App.tabs.includes(tab) && ++tries < 400) setTimeout(wait, 150); };
   setTimeout(wait, 150);
 };
 
@@ -441,13 +464,21 @@ function swapSides(tab) {
 function mergeBlock(tab, dir) {
   const res = tab.res;
   if (!res || tab.sel === -1 || tab.computing) return;
+  // typed since the comparison ran (real-time editor, the new one is on its way): the blocks are out of date
+  if (tab.srcL !== tab.left.text || tab.srcR !== tab.right.text) return;
   const b = tab.sel * 6;
   const l0 = res.blocks[b + 2], l1 = res.blocks[b + 3], r0 = res.blocks[b + 4], r1 = res.blocks[b + 5];
-  const join = (lines, old) => (lines.length ? lines.join('\n') + (old.endsWith('\n') ? '\n' : '') : '');
+  // The side keeps its own final newline; an empty side takes the other one's.
+  // A single empty line can only be written as a line break.
+  const join = (lines, old, src) => {
+    if (!lines.length) return '';
+    const text = lines.join('\n') + ((old ? old : src).endsWith('\n') ? '\n' : '');
+    return text === '' ? '\n' : text;
+  };
   pushUndo(tab);
   let l = tab.left.text, r = tab.right.text;
-  if (dir === 'right') r = join(tab.R.slice(0, r0).concat(tab.L.slice(l0, l1), tab.R.slice(r1)), r);
-  else l = join(tab.L.slice(0, l0).concat(tab.R.slice(r0, r1), tab.L.slice(l1)), l);
+  if (dir === 'right') r = join(tab.R.slice(0, r0).concat(tab.L.slice(l0, l1), tab.R.slice(r1)), r, l);
+  else l = join(tab.L.slice(0, l0).concat(tab.R.slice(r0, r1), tab.L.slice(l1)), l, r);
   applyTexts(tab, l, r);
 }
 
@@ -579,7 +610,9 @@ async function exportPatch(tab) {
   if (!patch) { toast('There are no differences to export.'); return; }
   const path = await Files.saveDialog({ title: 'Export patch', name: 'changes.diff', filters: 'Unified diff|*.diff;*.patch', ext: 'diff' });
   if (!path) return;
-  try { await Files.write(path, new TextEncoder().encode(patch)); savedToast(path, 'Exported'); }
+  // in the encoding of the file it applies to (a Windows-1252 file would not match a UTF-8 patch)
+  const enc = tab.left.encoding === 'windows-1252' ? 'windows-1252' : 'utf-8';
+  try { await Files.write(path, Files.encode(patch, enc, false)); savedToast(path, 'Exported'); }
   catch (e) { toast('Export failed: ' + e.message, { error: true }); }
 }
 async function printDiff(tab, onlyChanges) {
@@ -681,7 +714,11 @@ class InputView {
         onInput: (text) => {
           const s = tab[side];
           s.text = text;
-          if (!text && (s.name || s.path)) { s.name = ''; s.path = ''; s.eolKind = ''; this.labels(); renderTabs(); }
+          if (!text) {
+            const named = s.name || s.path;
+            Object.assign(s, newSide());
+            if (named) { this.labels(); renderTabs(); }
+          }
           Session.save();
         },
       });
@@ -767,6 +804,8 @@ class ResultView {
 
   destroy() {
     this.rtInput.cancel();
+    const t = this.tab;
+    if (t.res && (t.srcL !== t.left.text || t.srcR !== t.right.text) && App.tabs.includes(t)) runDiff(t, { keep: true });
     if (this.dv) this.dv.destroy();
   }
 
@@ -802,6 +841,7 @@ class ResultView {
       this.dv.setModel(this.model());
       this.dv.sel = t.sel;
       this.dv.render({ keep });
+      if (this.findBar && this.findRerun) this.findRerun();
     } else {
       this.applyDecor();
     }
@@ -1106,6 +1146,8 @@ class ResultView {
     const show = (cur) => { count.textContent = total ? (cur >= 0 ? (cur + 1) + ' of ' + total : total + ' found') : (this.findInput.value ? 'No results' : ''); };
     const run = () => { total = this.dv.setFind(this.findInput.value, matchCase); show(total ? this.dv.findStep(1) : -1); };
     const step = (d) => { if (total) show(this.dv.findStep(d)); };
+    // after a new result (merge, undo, option change): same query, without jumping to a match
+    this.findRerun = () => { total = this.dv ? this.dv.setFind(this.findInput.value, matchCase) : 0; show(-1); };
     this.findInput = h('input.text', {
       placeholder: 'Find in comparison', spellcheck: false,
       oninput: debounce(run, 140),
@@ -1526,7 +1568,7 @@ const App = {
     try { this.info = await Host.json('startup'); } catch (e) { this.info = {}; }
     if (this.info.maximized) document.body.classList.add('maximized');
     await History.load();
-    await Session.restore();
+    try { await Session.restore(); } catch (e) { this.tabs = []; this.active = null; }
     if (!this.tabs.length) this.tabs.push(newTab());
     if (!this.active) this.active = this.tabs[0];
     this.show();

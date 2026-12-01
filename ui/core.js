@@ -283,7 +283,14 @@ const Prefs = {
   load() {
     try {
       const raw = JSON.parse(localStorage.getItem('differ.prefs') || '{}');
-      for (const k of Object.keys(DEFAULT_PREFS)) if (k in raw && typeof raw[k] === typeof DEFAULT_PREFS[k]) this.data[k] = raw[k];
+      for (const k of Object.keys(DEFAULT_PREFS)) {
+        const v = raw[k], d = DEFAULT_PREFS[k];
+        if (v == null || typeof v !== typeof d || Array.isArray(v) !== Array.isArray(d)) continue;
+        if (typeof d === 'number' && !Number.isFinite(v)) continue;
+        this.data[k] = v;
+      }
+      if (Array.isArray(this.data.recent)) this.data.recent = this.data.recent.filter((x) => typeof x === 'string');
+      if (typeof this.data.fontSize === 'number') this.data.fontSize = Math.min(40, Math.max(6, this.data.fontSize));
     } catch (e) { /* keep defaults */ }
     this.apply();
   },

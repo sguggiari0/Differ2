@@ -1,7 +1,7 @@
 # Differ
 
 A fast, private text and code comparison tool for Windows. One small executable
-(about 300 KB), no installer, no account, no telemetry, no network access.
+(about 310 KB), no installer, no account, no telemetry, no network access.
 
     dist\Differ.exe
 

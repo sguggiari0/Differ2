@@ -180,6 +180,9 @@ class DiffView {
 
   _releaseChunk(c) {
     const el = this.chunkEls[c];
+    // a chunk in which a selection starts or ends stays: copying needs both ends
+    const sel = getSelection();
+    if (!sel.isCollapsed && (el.contains(sel.anchorNode) || el.contains(sel.focusNode))) return;
     el.style.height = el.offsetHeight + 'px';
     el.textContent = '';
     this.live.delete(c);
@@ -638,8 +641,18 @@ class DiffView {
     const { L, R, res } = this.m;
     const q = matchCase ? query : query.toLowerCase();
     const rows = [], sides = [], starts = [];
+    const unified = this.m.layout === 'unified';
+    const E = DiffEngine;
+    let anyCase = null;
     const scan = (text, row, side) => {
       const t = matchCase ? text : text.toLowerCase();
+      if (t.length !== text.length) {
+        // lower-casing changed the length (a few letters do that): positions must come from the text itself
+        anyCase = anyCase || new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+        anyCase.lastIndex = 0;
+        for (let mt; (mt = anyCase.exec(text)) !== null && rows.length < 50000;) { rows.push(row); sides.push(side); starts.push(mt.index); }
+        return;
+      }
       let p = t.indexOf(q);
       while (p !== -1 && rows.length < 50000) {
         rows.push(row); sides.push(side); starts.push(p);
@@ -648,7 +661,9 @@ class DiffView {
     };
     for (let r = 0; r < res.rows && rows.length < 50000; r++) {
       if (res.li[r] !== -1) scan(L[res.li[r]], r, 0);
-      if (res.ri[r] !== -1) scan(R[res.ri[r]], r, 1);
+      // the unified layout shows an unchanged line once
+      const once = unified && res.li[r] !== -1 && (res.type[r] === E.ROW_EQUAL || res.type[r] === E.ROW_IGNORED);
+      if (res.ri[r] !== -1 && !once) scan(R[res.ri[r]], r, 1);
     }
     this.findState = { query, matchCase, len: q.length, rows, sides, starts, cur: -1 };
     this._refind();

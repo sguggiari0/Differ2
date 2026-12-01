@@ -22,9 +22,8 @@ if [ ! -f build/app.ico ] || [ build/mkicon.exe -nt build/app.ico ]; then
 fi
 
 # --- UI archive + resources
-PRESENT=""
-for f in $UI_FILES; do [ -f "ui/$f" ] && PRESENT="$PRESENT $f"; done
-build/pack.exe build/ui.pak ui $PRESENT
+for f in $UI_FILES; do [ -f "ui/$f" ] || { echo "missing ui/$f"; exit 1; }; done
+build/pack.exe build/ui.pak ui $UI_FILES
 windres -i src/app.rc -o build/app.res.o
 
 # --- host

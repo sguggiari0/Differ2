@@ -657,6 +657,7 @@ const DiffEngine = (() => {
         let s = line;
         if (q) s = s.replace(QUOTE_RE, '"');
         if (dsh) s = s.replace(DASH_RE, '-');
+        const ruleText = s;   // what key() runs the rules on: quotes and dashes normalised, case as written
         if (cs) { const l = s.toLowerCase(); if (l.length === s.length) s = l; }
         let mask = null;
         if (ws || rules.length) {
@@ -665,7 +666,7 @@ const DiffEngine = (() => {
             const r = rules[i];
             r.lastIndex = 0;
             let mt;
-            while ((mt = r.exec(line)) !== null) {
+            while ((mt = r.exec(ruleText)) !== null) {
               if (mt[0].length === 0) { r.lastIndex++; continue; }
               mask.fill(1, mt.index, mt.index + mt[0].length);
             }
@@ -943,7 +944,8 @@ const DiffEngine = (() => {
       const p = new Int32Array(nr).fill(-1), kd = new Uint8Array(nr);
       let x = nr, y = na;
       while (x > 0 && y > 0) {
-        const mvv = mv[off[x] - lo[x] + y];
+        // outside the band of this row (the guide can jump further than a band is wide): walk back into it
+        const mvv = y > hi[x] ? 2 : y < lo[x] ? 1 : mv[off[x] - lo[x] + y];
         if (mvv === 1) x--;
         else if (mvv === 2) y--;
         else { p[x - 1] = y - 1; kd[x - 1] = mvv - 2; x--; y--; }
@@ -956,7 +958,8 @@ const DiffEngine = (() => {
       const nr = i1 - i0, na = j1 - j0;
       if (nr === 0 || na === 0) return;
       if (canAlign(nr, na)) { commit(align(i0, i1, j0, j1), i0, j0); return; }
-      for (let lv = level; lv <= MAX_LEVEL; lv++) if (relax(i0, i1, j0, j1, lv)) return;
+      // (not for the classic algorithms: looser keys would find matches they did not make)
+      if (!strict) for (let lv = level; lv <= MAX_LEVEL; lv++) if (relax(i0, i1, j0, j1, lv)) return;
       // nothing left to anchor on: align by similarity near the diagonal
       const diag = new Int32Array(nr + 1);
       for (let x = 0; x <= nr; x++) diag[x] = Math.round((x * na) / nr);
@@ -1619,7 +1622,7 @@ const DiffEngine = (() => {
         exact = false;
         const sa = a.subarray(pre, iEnd), sb = b.subarray(pre, jEnd);
         const ca = new Uint8Array(sa.length), cb = new Uint8Array(sb.length);
-        diffIds(sa, sb, ca, cb, idCount, true);
+        diffIds(sa, sb, ca, cb, idCount, false);   // anchors only: no need to pay for a minimal line diff here
         compact(sa, ca, sa.length, cb, sb.length, L.slice(pre, iEnd));
         compact(sb, cb, sb.length, ca, sa.length, R.slice(pre, jEnd));
         const segs = segment(ca, cb, sa.length, sb.length, pre, pre);
@@ -1815,6 +1818,16 @@ const DiffEngine = (() => {
         }
         refined.push(op);
       }
+      // The refinement can leave two equal stretches in a row (the kept end of a
+      // word, then the unchanged text after it): make them one, so that below an
+      // equality is always followed by a change.
+      let w = 0;
+      for (let x = 0; x < refined.length; x++) {
+        const op = refined[x], last = w ? refined[w - 1] : null;
+        if (last && last[0] === 0 && op[0] === 0) refined[w - 1] = [0, last[1], op[2], last[3], op[4]];
+        else refined[w++] = op;
+      }
+      refined.length = w;
       // Semantic clean-up: swallow short equalities that sit between larger
       // edits, they only make the result harder to read.
       const out = [];
@@ -1830,7 +1843,7 @@ const DiffEngine = (() => {
           const eq = Math.max(op[2] - op[1], op[4] - op[3]);
           const before = Math.max(prev[2] - prev[1], prev[4] - prev[3]);
           const after = Math.max(next[2] - next[1], next[4] - next[3]);
-          if (eq <= before && eq <= after && eq <= 4) {
+          if (next[0] === 1 && eq <= before && eq <= after && eq <= 4) {
             prev[2] = next[2]; prev[4] = next[4];
             x++;
             continue;
@@ -2029,7 +2042,8 @@ const DiffEngine = (() => {
     if (Array.isArray(v)) return v.map(sortKeysDeep);
     if (v && typeof v === 'object') {
       const o = {};
-      for (const k of Object.keys(v).sort()) o[k] = sortKeysDeep(v[k]);
+      // defineProperty: a key named "__proto__" must stay a key
+      for (const k of Object.keys(v).sort()) Object.defineProperty(o, k, { value: sortKeysDeep(v[k]), enumerable: true, writable: true, configurable: true });
       return o;
     }
     return v;
@@ -2043,7 +2057,7 @@ const DiffEngine = (() => {
       s.lines.sort((x, y) => (x < y ? -1 : x > y ? 1 : 0));
       return joinLines(s.lines, s.eolChars, s.finalNewline);
     },
-    joinLines: (t) => t.replace(/\s*(?:\r\n|\r|\n)\s*/g, ' ').trim(),
+    joinLines: (t) => splitLines(t).lines.map((x) => x.trim()).filter((x) => x !== '').join(' '),
     trim: (t) => {
       const s = splitLines(t);
       return joinLines(s.lines.map((x) => x.trim()), s.eolChars, s.finalNewline);

@@ -32,7 +32,7 @@
 #include "WebView2.h"
 
 #ifndef APP_VERSION
-#define APP_VERSION "1.2.1"
+#define APP_VERSION "1.2.2"
 #endif
 
 namespace {
@@ -278,8 +278,30 @@ bool readFile(const std::wstring& path, std::vector<BYTE>& out, ULONGLONG maxSiz
   return true;
 }
 
+bool writeRaw(const std::wstring& target, const BYTE* data, size_t size, DWORD attrs, DWORD* err);
+
+// An existing file is replaced in one step, through a temporary file next to
+// it: a write that fails half way (disk full, share gone) leaves it as it was.
 bool writeFile(const std::wstring& path, const BYTE* data, size_t size, DWORD* err) {
-  HANDLE h = CreateFileW(apiPath(path).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  std::wstring target = apiPath(path);
+  DWORD attrs = GetFileAttributesW(target.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+    return writeRaw(target, data, size, FILE_ATTRIBUTE_NORMAL, err);
+  }
+  std::wstring tmp = target + L".differ-tmp";
+  if (writeRaw(tmp, data, size, FILE_ATTRIBUTE_NORMAL, nullptr) &&
+      ReplaceFileW(target.c_str(), tmp.c_str(), nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr)) {
+    return true;
+  }
+  DeleteFileW(tmp.c_str());
+  // No temporary file possible here (folder not writable, file open elsewhere):
+  // write in place. CREATE_ALWAYS wants the hidden / system attributes repeated.
+  DWORD keep = attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+  return writeRaw(target, data, size, keep ? keep : FILE_ATTRIBUTE_NORMAL, err);
+}
+
+bool writeRaw(const std::wstring& target, const BYTE* data, size_t size, DWORD attrs, DWORD* err) {
+  HANDLE h = CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, attrs, nullptr);
   if (h == INVALID_HANDLE_VALUE) { if (err) *err = GetLastError(); return false; }
   size_t done = 0;
   bool ok = true;
@@ -344,6 +366,7 @@ std::vector<CachedFile> g_fileCache;
 std::vector<std::wstring> g_granted;  // paths the user picked (lower-case)
 
 bool g_pageReady = false;
+std::vector<std::wstring> g_pendingOpen;   // "open" messages from other launches that arrived before the page was ready
 bool g_closeConfirmed = false;
 bool g_dark = false;
 COLORREF g_bg = RGB(0xee, 0xf1, 0xf0);
@@ -481,11 +504,11 @@ struct Deferred {
   Ptr<ICoreWebView2Deferral> deferral;
   void json(const std::wstring& j, int status = 200) {
     respondJson(args.get(), j, status);
-    deferral->Complete();
+    if (deferral.get()) deferral->Complete();
   }
   void error(int status, const std::wstring& m) {
     respondError(args.get(), status, m);
-    deferral->Complete();
+    if (deferral.get()) deferral->Complete();
   }
 };
 
@@ -753,7 +776,7 @@ HRESULT onResourceRequested(ICoreWebView2*, ReqArgs* args) {
   if (!startsWith(path, L"/api/")) { serveStatic(args, path == L"/" ? L"/index.html" : path); return S_OK; }
 
   if (path == L"/api/read") apiRead(args, query);
-  else if (path == L"/api/write") apiWrite(args, req.get(), query);
+  else if (path == L"/api/write" && methodRaw.str() == L"POST") apiWrite(args, req.get(), query);
   else if (path == L"/api/startup") apiStartup(args);
   else if (path == L"/api/dialog/open") apiOpenDialog(args, query);
   else if (path == L"/api/dialog/save") apiSaveDialog(args, query);
@@ -788,6 +811,8 @@ HRESULT onWebMessage(ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* a
   if (m == L"ready") {
     g_pageReady = true;
     sendWindowState();
+    for (auto& msg : g_pendingOpen) postJson(msg);
+    g_pendingOpen.clear();
   } else if (m == L"min") {
     ShowWindow(g_hwnd, SW_MINIMIZE);
   } else if (m == L"max") {
@@ -945,6 +970,7 @@ std::wstring withCode(const wchar_t* text, HRESULT hr) {
 }
 
 void fatal(const wchar_t* text) {
+  if (g_exitCode == 0) g_exitCode = 1;
   MessageBoxW(g_hwnd, text, kAppName, MB_OK | MB_ICONERROR);
   if (g_hwnd) DestroyWindow(g_hwnd);
   else ExitProcess(1);
@@ -1069,7 +1095,7 @@ HRESULT onControllerCreated(HRESULT hr, ICoreWebView2Controller* ctrl) {
             CoStr uri;
             a->get_PermissionKind(&kind);
             a->get_Uri(&uri);
-            bool ours = startsWith(uri.str(), kOrigin);
+            bool ours = startsWith(uri.str(), (std::wstring(kOrigin) + L"/").c_str());
             a->put_State(ours && kind == COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ ? COREWEBVIEW2_PERMISSION_STATE_ALLOW
                                                                                      : COREWEBVIEW2_PERMISSION_STATE_DENY);
             return S_OK;
@@ -1177,12 +1203,11 @@ bool loadState(SavedState& st) {
 void openFilesInPage(const std::vector<std::wstring>& files, const std::wstring& opts) {
   if (files.empty()) return;
   for (auto& f : files) grant(f);
-  if (g_pageReady) {
-    postJson(L"{\"type\":\"open\",\"files\":" + jsonArray(files) + L",\"opts\":{" + opts + L"}}");
-  } else {
-    g_startFiles.insert(g_startFiles.end(), files.begin(), files.end());
-    if (!opts.empty()) g_openOpts = opts;
-  }
+  // Every launch is its own comparison. Until the page is up they wait in a
+  // queue (several can arrive: "git difftool" starts one launch per file).
+  std::wstring msg = L"{\"type\":\"open\",\"files\":" + jsonArray(files) + L",\"opts\":{" + opts + L"}}";
+  if (g_pageReady) postJson(msg);
+  else g_pendingOpen.push_back(msg);
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1426,6 +1451,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int showCmd) {
       newInstance = true;
       g_transient = true;
       g_exitCode = 1;   // until the merged result has been saved
+    } else if (mergeFlag) {
+      // Never report success for a merge that could not even start.
+      MessageBoxW(nullptr, L"A merge needs at least the local and the remote file:\n\n"
+                           L"Differ.exe --merge --base BASE --local LOCAL --remote REMOTE --output MERGED", kAppName, MB_OK | MB_ICONERROR);
+      return 1;
     }
   }
 
@@ -1442,8 +1472,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int showCmd) {
   }
 
   // ---- single instance: hand our files to the window that is already open
-  HANDLE mutex = CreateMutexW(nullptr, FALSE, g_dev ? L"Local\\DifferSingleInstanceDev" : L"Local\\DifferSingleInstance");
-  if (!newInstance && mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+  // (Windows of their own - a merge, --wait - stay out of this: holding the mutex
+  // would make a normal launch wait for a main window that is not coming.)
+  HANDLE mutex = newInstance ? nullptr : CreateMutexW(nullptr, FALSE, g_dev ? L"Local\\DifferSingleInstanceDev" : L"Local\\DifferSingleInstance");
+  if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
     HWND other = nullptr;
     for (int i = 0; i < 50 && !(other = FindWindowW(cls, nullptr)); ++i) Sleep(100);
     if (other) {

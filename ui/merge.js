@@ -263,8 +263,8 @@ class MergeView {
           path = await Files.saveDialog({ title: 'Save merged result', name: m.name || 'merged.txt', filters: 'All files|*.*' });
           if (!path) return;
         }
-        // the result keeps the encoding and line endings of the local version
-        await Files.write(path, Files.sideBytes(Object.assign({}, m.local, { text })));
+        // the result keeps the encoding and line endings of the local version (of the remote one if local is empty)
+        await Files.write(path, Files.sideBytes(Object.assign({}, m.local.text ? m.local : m.remote, { text })));
         this.tab.saved = true;
         if (Host.native && App.info.transient) Host.post('exit:0');
         else savedToast(path);
