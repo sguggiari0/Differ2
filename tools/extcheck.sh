@@ -9,9 +9,10 @@
 #    both sides, with CRLF line ends on both sides, and CRLF on one side only.
 # 2. Three-way merge. Every file that both parents of a merge commit changed
 #    gives a triple. Where "git merge-file" and Differ both merge it without a
-#    conflict, the two results must be the same text.
+#    conflict, the two results must be the same text; a merge that only Differ
+#    finds clean must be one where both sides made the same change.
 #
-# Needs git and a dev window, as tools/gitcheck.sh does. Failures are kept in
+# Needs git and a dev window, as tools/gitcheck.sh does. The work files stay in
 # build/extcheck.
 cd "$(dirname "$0")/.."
 repo="$1"; maxp="${2:-120}"; maxm="${3:-60}"

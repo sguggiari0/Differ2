@@ -739,7 +739,7 @@ const DiffEngine = (() => {
   const BAND_MAX_CELLS = 8000000;   // cells of one banded alignment
   const MAX_LEVEL = 3;              // loosest line key: 1 no whitespace/case, 2 letters+digits, 3 digits masked
 
-  // Algorithms on offer (opts.algorithm). 'minimal' - the fewest changed lines,
+  // as git diff --minimal - is also understood but not listed.
   // whatever it costs - is also understood but not listed.
   const ALGORITHMS = [
     { id: 'smart', name: 'Smart', hint: 'Anchors on distinctive lines, then lines up edited lines by similarity' },
