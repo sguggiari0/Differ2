@@ -32,25 +32,30 @@ const Engine = {
       if (c) c.rej(new Error('The comparison engine stopped unexpectedly'));
     };
   },
-  // `owner` is whoever asks (a tab). A newer request of the same owner supersedes
-  // its request in flight; a request of another owner waits for its turn, so one
-  // tab never throws away the comparison another one is waiting for.
+  // There is one worker, so one comparison runs at a time. `owner` is whoever
+  // asks (a tab). A new request takes the worker over: from an older request
+  // of the same owner, or from one whose tab is not in front. Only a request
+  // for a tab in the background does not interrupt the tab in front: it is
+  // turned away ("cancelled"), and that tab compares when it is shown.
   compute(left, right, opts, owner) {
     if (!this.worker) return Promise.resolve().then(() => DiffEngine.compute(left, right, opts));
-    if (this.cur && this.cur.owner !== owner) return this.cur.settled.then(() => this.compute(left, right, opts, owner));
-    if (this.cur) {
-      const c = this.cur;
-      this.cur = null;
-      this.worker.terminate();
-      this.spawn();
-      c.rej(new Error('cancelled'));
-    }
+    const front = (o) => typeof App !== 'undefined' && App.active === o;
+    if (this.cur && this.cur.owner !== owner && front(this.cur.owner) && !front(owner)) return Promise.reject(new Error('cancelled'));
+    if (this.cur) this.cancel(this.cur.owner);
     const cur = { id: ++this.seq, owner };
     const p = new Promise((res, rej) => { cur.res = res; cur.rej = rej; });
-    cur.settled = p.then(() => {}, () => {});
     this.cur = cur;
     this.worker.postMessage({ id: cur.id, left, right, opts });
     return p;
+  },
+  // Stops the comparison running for `owner`: its tab was closed, or a newer request replaces it.
+  cancel(owner) {
+    const c = this.cur;
+    if (!c || !this.worker || c.owner !== owner) return;
+    this.cur = null;
+    this.worker.terminate();
+    this.spawn();
+    c.rej(new Error('cancelled'));
   },
 };
 
@@ -107,7 +112,7 @@ function fixOpts(o) {
   // anything else that is not a valid value (stored by another version, or damaged) goes back to its default
   if (o.layout !== 'split' && o.layout !== 'unified') o.layout = 'split';
   if (!['smart', 'word', 'char'].includes(o.precision)) o.precision = 'smart';
-  if (typeof o.syntax !== 'string') o.syntax = 'auto';
+  if (o.syntax !== 'auto' && o.syntax !== 'none' && !Highlighter.list.some((x) => x.id === o.syntax)) o.syntax = 'auto';
   if (!Array.isArray(o.ignoreRules)) o.ignoreRules = [];
   o.ignoreRules = o.ignoreRules.filter((x) => typeof x === 'string');
   if (!(Number.isInteger(o.context) && o.context >= 0)) o.context = null;
@@ -172,6 +177,7 @@ async function runDiff(tab, o) {
     if (tab.runToken === token) {
       tab.computing = false;
       if (e.message !== 'cancelled') toast('Comparison failed: ' + e.message, { error: true });
+      if (App.active === tab && App.view.renderNotes) App.view.renderNotes();   // no longer "Comparing..."
     }
     return false;
   }
@@ -180,19 +186,27 @@ async function runDiff(tab, o) {
   tab.L = DiffEngine.splitLines(left).lines;
   tab.R = DiffEngine.splitLines(right).lines;
   tab.res = res;
-  tab.srcL = left; tab.srcR = right;   // the texts this result describes
+  tab.srcL = left; tab.srcR = right; tab.srcOpts = JSON.stringify(opts);   // what this result was made from
   tab.prep = DiffEngine.makePrep(opts);
   resolveSyntax(tab);
   const nb = res.blocks.length / 6;
   if (tab.sel >= nb) tab.sel = nb - 1;
   if (App.active === tab && tab.view === 'result' && App.view.onResult) App.view.onResult(!!o.keep);
+  if (tab.histPending) { tab.histPending = false; History.add(tab); }
   return true;
+}
+// Whether the tab's result is the comparison of its current texts with its current options.
+function upToDate(tab) {
+  return !!tab.res && tab.srcL === tab.left.text && tab.srcR === tab.right.text && tab.srcOpts === JSON.stringify(diffOpts(tab.opts));
 }
 
 // ------------------------------------------------------------------ history
 const History = {
   list: [],
-  async load() { this.list = (await KV.get('hist-index')) || []; },
+  async load() {
+    const list = await KV.get('hist-index');
+    this.list = Array.isArray(list) ? list.filter((x) => x && typeof x.id === 'string' && typeof x.sig === 'string') : [];
+  },
   sig(l, r) {
     let hsh = 2166136261 ^ l.length;
     // every character counts: two texts that differ in one digit are two entries
@@ -213,7 +227,7 @@ const History = {
     };
     const dupe = this.list.findIndex((x) => x.sig === sig);
     if (dupe !== -1) { meta.id = this.list[dupe].id; this.list.splice(dupe, 1); }
-    else if (!(await KV.set('hist:' + meta.id, { left: Object.assign({}, tab.left), right: Object.assign({}, tab.right) }))) return;
+    else if (!(await KV.set('hist:' + meta.id, { left: Session.meta(tab.left, true), right: Session.meta(tab.right, true) }))) return;
     this.list.unshift(meta);
     while (this.list.length > 40) { const old = this.list.pop(); KV.del('hist:' + old.id); }
     tab.histId = meta.id;
@@ -229,50 +243,116 @@ const History = {
 };
 
 // ------------------------------------------------------------------ session
+// The open comparisons, kept so that they are back after a restart.
+// Stored as an index (key "session": tabs, their options and what is known
+// about each side) plus one entry per side for its text ("sess:<tab>:<side>").
+// A text is written again only when it has changed, so typing in one tab does
+// not rewrite the files open in the others.
 const Session = {
-  pack(s) {
-    const o = Object.assign({}, s);
-    if (o.text.length > 3000000 && o.path) { o.text = ''; o.reload = true; }
+  written: new Map(),   // text key -> the text last stored under it
+  queue: Promise.resolve(),
+
+  // What is stored about a side besides its text (with withText: the text too).
+  meta(s, withText) {
+    const o = { name: s.name, path: s.path, encoding: s.encoding, bom: !!s.bom, eol: s.eol, eolKind: s.eolKind, dirty: !!s.dirty };
+    if (withText) o.text = s.text;
     return o;
   },
-  async saveNow() {
+  // A side from storage: only what is valid is taken over.
+  side(m) {
+    const s = newSide();
+    if (!m || typeof m !== 'object') return s;
+    if (typeof m.text === 'string') s.text = m.text;
+    if (typeof m.name === 'string') s.name = m.name;
+    if (typeof m.path === 'string') s.path = m.path;
+    if (['utf-8', 'utf-16le', 'utf-16be', 'windows-1252'].includes(m.encoding)) s.encoding = m.encoding;
+    if (['\n', '\r\n', '\r'].includes(m.eol)) s.eol = m.eol;
+    if (['', 'lf', 'crlf', 'cr', 'mixed'].includes(m.eolKind)) s.eolKind = m.eolKind;
+    s.bom = !!m.bom;
+    s.dirty = !!m.dirty;
+    return s;
+  },
+  // One save at a time, each of the state at the moment it runs.
+  saveNow() {
+    this.queue = this.queue.then(() => this.write()).catch(() => {});
+    return this.queue;
+  },
+  async write() {
     if (App.info.transient) return;   // a window opened for another program leaves the saved session alone
-    if (!Prefs.data.restoreSession) { await KV.del('session'); return; }
+    if (!Prefs.data.restoreSession) { await this.wipe(); return; }
     const tabs = App.tabs.filter((t) => t.kind === 'diff');
-    await KV.set('session', {
-      active: tabs.indexOf(App.active),
-      tabs: tabs.map((t) => ({ view: t.view, left: this.pack(t.left), right: this.pack(t.right), opts: t.opts, histId: t.histId })),
-    });
+    const index = { v: 2, active: tabs.indexOf(App.active), tabs: [] };
+    const keep = new Set();
+    for (const t of tabs) {
+      if (!t.uid) t.uid = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+      const entry = { uid: t.uid, view: t.view, opts: t.opts, histId: t.histId, label: t.label || '' };
+      for (const side of ['left', 'right']) {
+        const s = t[side], m = this.meta(s);
+        // a large file that has not been edited is read from disk again instead of being stored
+        if (s.text.length > 3000000 && s.path && !s.dirty) m.reload = true;
+        else {
+          m.textKey = 'sess:' + t.uid + ':' + side;
+          keep.add(m.textKey);
+          if (this.written.get(m.textKey) !== s.text && await KV.set(m.textKey, s.text)) this.written.set(m.textKey, s.text);
+        }
+        entry[side] = m;
+      }
+      index.tabs.push(entry);
+    }
+    await KV.set('session', index);
+    for (const key of Array.from(this.written.keys())) if (!keep.has(key)) { this.written.delete(key); KV.del(key); }
+  },
+  async wipe() {
+    await KV.del('session');
+    for (const key of await KV.keys()) if (typeof key === 'string' && key.startsWith('sess:')) KV.del(key);
+    this.written.clear();
   },
   async restore() {
     if (!Prefs.data.restoreSession || App.info.transient) return;
     const data = await KV.get('session');
-    if (!data || !Array.isArray(data.tabs)) return;
-    for (const st of data.tabs) {
+    const uids = new Set();
+    for (const st of data && Array.isArray(data.tabs) ? data.tabs : []) {
+      if (!st || typeof st !== 'object') continue;
       const t = newTab();
-      Object.assign(t.left, st.left);
-      Object.assign(t.right, st.right);
-      if (typeof t.left.text !== 'string' || typeof t.right.text !== 'string') continue;
-      fixOpts(Object.assign(t.opts, st.opts || {}));
-      t.opts.realtime = false;
-      t.view = st.view === 'result' ? 'result' : 'input';
-      t.histId = st.histId || null;
       for (const side of ['left', 'right']) {
-        if (t[side].reload) {
-          delete t[side].reload;
-          try { Object.assign(t[side], await Files.read(t[side].path)); } catch (e) { /* file is gone */ }
+        const m = st[side] && typeof st[side] === 'object' ? st[side] : {};
+        const s = t[side] = this.side(m);
+        if (m.reload && s.path) {
+          try { Object.assign(s, await Files.read(s.path)); delete s.binary; s.dirty = false; } catch (e) { /* the file is gone: the side comes back empty, with its name */ }
+        } else if (typeof m.textKey === 'string') {
+          const text = await KV.get(m.textKey);
+          if (typeof text === 'string') { s.text = text; this.written.set(m.textKey, text); }
         }
       }
+      if (st.opts && typeof st.opts === 'object') Object.assign(t.opts, st.opts);
+      fixOpts(t.opts);
+      t.opts.realtime = false;
+      t.view = st.view === 'result' ? 'result' : 'input';
+      t.histId = typeof st.histId === 'string' ? st.histId : null;
+      if (typeof st.label === 'string' && st.label) t.label = st.label;
+      // the text keys carry the tab's id: keep it, so that unchanged texts are not written again
+      if (typeof st.uid === 'string' && st.uid && !uids.has(st.uid)) { t.uid = st.uid; uids.add(st.uid); }
       App.tabs.push(t);
     }
-    App.active = App.tabs[clamp(data.active | 0, 0, App.tabs.length - 1)] || null;
+    if (App.tabs.length) App.active = App.tabs[clamp(data.active | 0, 0, App.tabs.length - 1)] || null;
+    // texts no tab refers to any more (a save that was cut short, a tab whose id was not kept)
+    const live = new Set(App.tabs.filter((t) => t.uid).flatMap((t) => ['sess:' + t.uid + ':left', 'sess:' + t.uid + ':right']));
+    for (const key of await KV.keys()) {
+      if (typeof key === 'string' && key.startsWith('sess:') && !live.has(key)) { this.written.delete(key); KV.del(key); }
+    }
+    for (const key of Array.from(this.written.keys())) if (!live.has(key)) this.written.delete(key);
   },
 };
 Session.save = debounce(() => Session.saveNow(), 700);
 
 // ------------------------------------------------------------------ actions
+// What a tool hands over from the folder for temporary files is gone a moment later: not worth listing as recent.
+const isTempPath = (p) => {
+  const plain = (x) => x.replace(/\//g, '\\').toLowerCase();
+  return [].concat(App.info.temp || []).some((t) => t && plain(p).startsWith(plain(t)));
+};
 function addRecent(path) {
-  if (!path) return;
+  if (!path || isTempPath(path)) return;
   const list = Prefs.data.recent.filter((p) => p.toLowerCase() !== path.toLowerCase());
   list.unshift(path);
   Prefs.set('recent', list.slice(0, 12));
@@ -283,7 +363,7 @@ async function loadPath(tab, side, path) {
     const s = await Files.read(path);
     if (s.binary) toast(s.name + ' looks like a binary file. Showing it as text.');
     delete s.binary;
-    Object.assign(tab[side], s);
+    tab[side] = Object.assign(newSide(), s);
     addRecent(path);
     return true;
   } catch (e) {
@@ -295,6 +375,9 @@ async function loadPath(tab, side, path) {
 // Called after a side's content was replaced from outside the editors.
 function sideChanged(tab) {
   tab.sel = -1;
+  tab.undo = [];   // another file: a new starting point
+  tab.redo = [];
+  tab.label = '';
   Session.save();
   renderTabs();
   if (App.active !== tab) { tab.res = null; return; }
@@ -325,15 +408,12 @@ async function openPathsNow(paths, launch) {
   const okL = await loadPath(tab, 'left', paths[0]);
   const okR = paths.length > 1 ? await loadPath(tab, 'right', paths[1]) : false;
   if (okL && okR) { tab.view = 'result'; tab.res = null; }
+  tab.undo = [];
+  tab.redo = [];
+  if (okL && okR) tab.histPending = true;   // goes into the history once it has been compared
   if (App.active === tab) App.show(); else App.activate(tab);
-  if (okL && okR) History.addWhenReady(tab);
   Session.save();
 }
-History.addWhenReady = (tab) => {
-  let tries = 0;
-  const wait = () => { if (tab.res && !tab.computing) History.add(tab); else if (App.tabs.includes(tab) && ++tries < 400) setTimeout(wait, 150); };
-  setTimeout(wait, 150);
-};
 
 async function openFilesDialog() {
   const paths = await Files.pick(true, 'Open one or two files to compare');
@@ -383,8 +463,10 @@ function bindDrop(el, tab, sideFor) {
   });
 }
 // Never let a stray drop navigate the window away.
-window.addEventListener('dragover', (e) => e.preventDefault());
-window.addEventListener('drop', (e) => e.preventDefault());
+// (Only files: dragging selected text around inside an editor keeps working.)
+const dragsFiles = (e) => !!e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+window.addEventListener('dragover', (e) => { if (dragsFiles(e)) e.preventDefault(); });
+window.addEventListener('drop', (e) => { if (dragsFiles(e)) e.preventDefault(); });
 
 function findDifference(tab) {
   if (!tab.left.text && !tab.right.text) { toast('Paste some text or open a file on each side first.'); return; }
@@ -393,8 +475,8 @@ function findDifference(tab) {
   tab.undo = [];
   tab.redo = [];
   tab.res = null;
+  tab.histPending = true;
   App.show();
-  History.addWhenReady(tab);
   Session.save();
 }
 
@@ -407,7 +489,7 @@ function editInput(tab) {
 }
 
 function clearTab(tab) {
-  const before = { left: tab.left, right: tab.right, view: tab.view };
+  const before = { left: tab.left, right: tab.right, view: tab.view, label: tab.label, undo: tab.undo, redo: tab.redo, histId: tab.histId };
   tab.left = newSide();
   tab.right = newSide();
   tab.res = null;
@@ -415,37 +497,88 @@ function clearTab(tab) {
   tab.view = 'input';
   tab.opts.realtime = false;
   tab.histId = null;
+  tab.label = '';
+  tab.undo = [];
+  tab.redo = [];
+  tab.histPending = false;
   App.show();
   Session.save();
   if (before.left.text || before.right.text) {
-    toast('Cleared.', { action: { label: 'Undo', run: () => { tab.left = before.left; tab.right = before.right; tab.view = before.view; tab.res = null; App.show(); Session.save(); } } });
+    toast('Cleared.', { action: { label: 'Undo', run: () => {
+      if (!App.tabs.includes(tab)) return;
+      Object.assign(tab, before);
+      tab.res = null;
+      if (App.active === tab) App.show();
+      Session.save();
+    } } });
   }
 }
 
+// Undo and redo keep whole sides - the text and the file it belongs to, its
+// encoding and line ends - so going back never puts one file's text under
+// another file's name.
+const snapshot = (tab) => ({ left: Object.assign({}, tab.left), right: Object.assign({}, tab.right) });
 function pushUndo(tab) {
-  tab.undo.push({ l: tab.left.text, r: tab.right.text });
+  tab.undo.push(snapshot(tab));
   if (tab.undo.length > 60) tab.undo.shift();
   tab.redo = [];
 }
-function applyTexts(tab, l, r) {
-  tab.left.text = l;
-  tab.right.text = r;
-  if (App.active === tab && App.view.syncPanes) App.view.syncPanes();
+// The tab's sides or their texts were replaced by the program: show them and compare again.
+function sidesReplaced(tab) {
+  if (App.active === tab) {
+    if (App.view.syncPanes) App.view.syncPanes();
+    else if (App.view.syncFromTab) App.view.syncFromTab();
+    if (App.view.renderHead) App.view.renderHead();
+  }
   Session.save();
   renderTabs();
-  runDiff(tab, { keep: true });
+  if (tab.view === 'result') runDiff(tab, { keep: true });
+  else tab.res = null;
+}
+function applyTexts(tab, l, r) {
+  if (tab.left.text !== l) { tab.left.text = l; tab.left.dirty = true; }
+  if (tab.right.text !== r) { tab.right.text = r; tab.right.dirty = true; }
+  sidesReplaced(tab);
 }
 function undo(tab) {
-  if (!tab.undo.length) return;
-  tab.redo.push({ l: tab.left.text, r: tab.right.text });
-  const s = tab.undo.pop();
-  applyTexts(tab, s.l, s.r);
+  if (!tab.undo.length || !App.tabs.includes(tab)) return;
+  tab.redo.push(snapshot(tab));
+  Object.assign(tab, tab.undo.pop());
+  sidesReplaced(tab);
 }
 function redo(tab) {
-  if (!tab.redo.length) return;
-  tab.undo.push({ l: tab.left.text, r: tab.right.text });
-  const s = tab.redo.pop();
-  applyTexts(tab, s.l, s.r);
+  if (!tab.redo.length || !App.tabs.includes(tab)) return;
+  tab.undo.push(snapshot(tab));
+  Object.assign(tab, tab.redo.pop());
+  sidesReplaced(tab);
+}
+
+// Lines to text. A last line that is empty needs a line end of its own to exist at all.
+function linesToText(lines, finalNewline) {
+  if (!lines.length) return '';
+  return lines.join('\n') + (finalNewline || lines[lines.length - 1] === '' ? '\n' : '');
+}
+
+// Text typed into a side. A side that is emptied becomes a new text: it
+// forgets the file it came from, its encoding and its line ends - unless the
+// old text comes straight back (Ctrl+Z in the editor). True when the side's
+// name changed.
+const emptied = new WeakMap();
+function sideInput(tab, side, text) {
+  const s = tab[side];
+  if (text === s.text) return false;
+  if (!text) {
+    const was = Object.assign({}, s);
+    Object.assign(s, newSide());
+    emptied.set(s, was);
+    return !!(was.name || was.path);
+  }
+  const was = emptied.get(s);
+  emptied.delete(s);
+  if (was && text === was.text) { Object.assign(s, was); return !!(was.name || was.path); }
+  s.text = text;
+  s.dirty = true;
+  return false;
 }
 
 function swapSides(tab) {
@@ -453,11 +586,7 @@ function swapSides(tab) {
   tab.left = tab.right;
   tab.right = t;
   tab.sel = -1;
-  if (tab.view === 'input') { App.view.syncFromTab(); Session.save(); renderTabs(); return; }
-  if (App.view.syncPanes) App.view.syncPanes();
-  Session.save();
-  renderTabs();
-  runDiff(tab, { keep: true });
+  sidesReplaced(tab);
 }
 
 // Copies one changed block across: dir 'right' = left -> right.
@@ -465,17 +594,13 @@ function mergeBlock(tab, dir) {
   const res = tab.res;
   if (!res || tab.sel === -1 || tab.computing) return;
   // typed since the comparison ran (real-time editor, the new one is on its way): the blocks are out of date
-  if (tab.srcL !== tab.left.text || tab.srcR !== tab.right.text) return;
+  if (!upToDate(tab)) return;
   const b = tab.sel * 6;
   const l0 = res.blocks[b + 2], l1 = res.blocks[b + 3], r0 = res.blocks[b + 4], r1 = res.blocks[b + 5];
   // The side keeps its own final newline; an empty side takes the other one's.
-  // A single empty line can only be written as a line break.
-  const join = (lines, old, src) => {
-    if (!lines.length) return '';
-    const text = lines.join('\n') + ((old ? old : src).endsWith('\n') ? '\n' : '');
-    return text === '' ? '\n' : text;
-  };
+  const join = (lines, old, src) => linesToText(lines, (old ? old : src).endsWith('\n'));
   pushUndo(tab);
+  tab.revealSel = true;   // the change that follows takes the selection: show it
   let l = tab.left.text, r = tab.right.text;
   if (dir === 'right') r = join(tab.R.slice(0, r0).concat(tab.L.slice(l0, l1), tab.R.slice(r1)), r, l);
   else l = join(tab.L.slice(0, l0).concat(tab.R.slice(r0, r1), tab.L.slice(l1)), l, r);
@@ -485,7 +610,8 @@ function mergeBlock(tab, dir) {
 function transformTab(tab, key, label) {
   const fn = DiffEngine.transforms[key];
   let l, r;
-  try { l = fn(tab.left.text); r = fn(tab.right.text); }
+  // (an empty side stays empty: formatting JSON on one side only is fine)
+  try { l = tab.left.text ? fn(tab.left.text) : ''; r = tab.right.text ? fn(tab.right.text) : ''; }
   catch (e) { toast(key === 'formatJson' ? 'Both sides must contain valid JSON to format it.' : 'Could not transform the text.', { error: true }); return; }
   if (l === tab.left.text && r === tab.right.text) { toast('Nothing to change.'); return; }
   pushUndo(tab);
@@ -513,6 +639,14 @@ function savedToast(path, what) {
   toast((what || 'Saved') + ' ' + baseName(path), { action: { label: 'Show in folder', run: () => Host.json('reveal', { path }).catch(() => {}) } });
 }
 
+// What saving changes about a file without having been asked to, if anything.
+function saveNotice(s) {
+  const notes = [];
+  if (s.eolKind === 'mixed') notes.push('the file had mixed line ends; they are now all ' + (s.eol === '\r\n' ? 'CRLF' : s.eol === '\r' ? 'CR' : 'LF'));
+  if (!Files.fits(s.text, s.encoding)) notes.push('it is now UTF-8, because the text has characters that Windows-1252 cannot hold');
+  return notes.length ? 'Note: ' + notes.join('; ') + '.' : '';
+}
+
 async function saveSide(tab, side) {
   const s = tab[side];
   try {
@@ -521,13 +655,21 @@ async function saveSide(tab, side) {
       name: s.name || (side === 'left' ? 'original.txt' : 'changed.txt'), filters: 'All files|*.*',
     });
     if (!path) return;
+    const note = saveNotice(s);
     await Files.write(path, Files.sideBytes(s));
     s.path = path;
     s.name = baseName(path);
+    s.dirty = false;
+    // the side now is what was written
+    if (s.eolKind === 'mixed') s.eolKind = s.eol === '\r\n' ? 'crlf' : s.eol === '\r' ? 'cr' : 'lf';
+    if (!Files.fits(s.text, s.encoding)) { s.encoding = 'utf-8'; s.bom = false; }
     addRecent(path);
+    Session.save();
     renderTabs();
     if (App.view.renderHead) App.view.renderHead();
+    if (App.view.renderNotes) App.view.renderNotes();
     savedToast(path);
+    if (note) toast(note, { ms: 8000 });
   } catch (e) { toast('Could not save: ' + e.message, { error: true }); }
 }
 
@@ -611,7 +753,7 @@ async function exportPatch(tab) {
   const path = await Files.saveDialog({ title: 'Export patch', name: 'changes.diff', filters: 'Unified diff|*.diff;*.patch', ext: 'diff' });
   if (!path) return;
   // in the encoding of the file it applies to (a Windows-1252 file would not match a UTF-8 patch)
-  const enc = tab.left.encoding === 'windows-1252' ? 'windows-1252' : 'utf-8';
+  const enc = tab.left.encoding === 'windows-1252' || tab.right.encoding === 'windows-1252' ? 'windows-1252' : 'utf-8';
   try { await Files.write(path, Files.encode(patch, enc, false)); savedToast(path, 'Exported'); }
   catch (e) { toast('Export failed: ' + e.message, { error: true }); }
 }
@@ -712,13 +854,7 @@ class InputView {
       const cp = new CodePane({
         placeholder: 'Paste text here, or drop a file',
         onInput: (text) => {
-          const s = tab[side];
-          s.text = text;
-          if (!text) {
-            const named = s.name || s.path;
-            Object.assign(s, newSide());
-            if (named) { this.labels(); renderTabs(); }
-          }
+          if (sideInput(tab, side, text)) { this.labels(); renderTabs(); }
           Session.save();
         },
       });
@@ -798,14 +934,14 @@ class ResultView {
   }
 
   mounted() {
-    if (this.tab.res && !this.tab.computing) this.onResult(false);
+    // (a result made from other text or other options - the tab was in the background meanwhile - is not shown)
+    if (upToDate(this.tab) && !this.tab.computing) this.onResult(false);
     else runDiff(this.tab);
   }
 
   destroy() {
     this.rtInput.cancel();
-    const t = this.tab;
-    if (t.res && (t.srcL !== t.left.text || t.srcR !== t.right.text) && App.tabs.includes(t)) runDiff(t, { keep: true });
+    if (this.findCancel) this.findCancel();
     if (this.dv) this.dv.destroy();
   }
 
@@ -836,11 +972,15 @@ class ResultView {
     const t = this.tab;
     this.renderHead();
     this.renderNotes();
-    this.renderSide();
+    // (the tools do not depend on the result: rebuilding them on every comparison would reset
+    // their scroll position and close an open menu while one types in the real-time editor)
+    if (t.sideTab === 'history') this.renderSide();
     if (this.dv) {
       this.dv.setModel(this.model());
       this.dv.sel = t.sel;
       this.dv.render({ keep });
+      // after a merge the selection is on the change that followed: make sure it can be seen before it is merged too
+      if (t.revealSel) { t.revealSel = false; if (t.sel !== -1) this.dv.gotoBlock(t.sel); }
       if (this.findBar && this.findRerun) this.findRerun();
     } else {
       this.applyDecor();
@@ -857,6 +997,7 @@ class ResultView {
       this.dv.setModel(this.model());
       this.dv.sel = t.sel;
       this.dv.render({ keep: true });
+      if (this.findBar && this.findRerun) this.findRerun();   // the layout decides what counts as one match
     } else if (this.rt) {
       this.rt.left.setWrap(!t.opts.nowrap);
       this.rt.right.setWrap(!t.opts.nowrap);
@@ -965,9 +1106,12 @@ class ResultView {
     t.right = Object.assign(newSide(), data.right);
     t.histId = it.id;
     t.sel = -1;
+    t.label = '';
     this.syncPanes();
     Session.save();
     this.renderSide();
+    this.renderHead();
+    renderTabs();
     runDiff(t);
   }
 
@@ -1134,8 +1278,10 @@ class ResultView {
   toggleFind(open) {
     if (this.findBar) {
       if (open) { this.findInput.focus(); this.findInput.select(); return; }
+      if (this.findCancel) this.findCancel();
       this.findBar.remove();
       this.findBar = null;
+      this.findRerun = null;
       if (this.dv) this.dv.setFind('', false);
       return;
     }
@@ -1148,9 +1294,11 @@ class ResultView {
     const step = (d) => { if (total) show(this.dv.findStep(d)); };
     // after a new result (merge, undo, option change): same query, without jumping to a match
     this.findRerun = () => { total = this.dv ? this.dv.setFind(this.findInput.value, matchCase) : 0; show(-1); };
+    const typed = debounce(run, 140);
+    this.findCancel = () => typed.cancel();
     this.findInput = h('input.text', {
       placeholder: 'Find in comparison', spellcheck: false,
-      oninput: debounce(run, 140),
+      oninput: typed,
       onkeydown: (e) => {
         if (e.key === 'Enter') { e.preventDefault(); step(e.shiftKey ? -1 : 1); }
         else if (e.key === 'Escape') { e.stopPropagation(); this.toggleFind(false); }
@@ -1173,7 +1321,11 @@ class ResultView {
     const t = this.tab;
     const mk = (side) => new CodePane({
       placeholder: side === 'left' ? 'Original text' : 'Changed text',
-      onInput: (text) => { t[side].text = text; Session.save(); this.rtInput(); },
+      onInput: (text) => {
+        if (sideInput(t, side, text)) { renderTabs(); this.renderHead(); }
+        Session.save();
+        this.rtInput();
+      },
       onScroll: () => this.rtScroll(side),
       onCaret: () => this.rtCaret(side),
     });
@@ -1189,14 +1341,14 @@ class ResultView {
   syncPanes() {
     if (!this.rt) return;
     const t = this.tab;
-    if (this.rt.left.text !== t.left.text) this.rt.left.setText(t.left.text, { keepScroll: true });
-    if (this.rt.right.text !== t.right.text) this.rt.right.setText(t.right.text, { keepScroll: true });
+    if (this.rt.left.text !== t.left.text) this.rt.left.setText(t.left.text, { keepScroll: true, keepCaret: true });
+    if (this.rt.right.text !== t.right.text) this.rt.right.setText(t.right.text, { keepScroll: true, keepCaret: true });
   }
 
   applyDecor() {
     const t = this.tab;
     if (!this.rt || !t.res) return;
-    if (this.rt.left.text !== t.left.text || this.rt.right.text !== t.right.text) return;   // a newer diff is on its way
+    if (!upToDate(t)) return;   // typed since: the result for the new text is on its way
     const E = DiffEngine, res = t.res;
     const clsL = new Uint8Array(t.L.length), clsR = new Uint8Array(t.R.length);
     const rowL = new Int32Array(t.L.length), rowR = new Int32Array(t.R.length);
@@ -1225,8 +1377,9 @@ class ResultView {
       ? (i) => (i < lines.length && lines[i].length < 3000 ? Highlighter.tokens(t.lang, lines[i], states ? states[i] : 0).tok : null)
       : null);
     const cur = this.curRanges();
-    this.rt.left.setDecor({ cls: clsL, inline: (i) => inl(rowL[i]).l, tokens: tok(t.L, t.statesL), cur: cur.l });
-    this.rt.right.setDecor({ cls: clsR, inline: (i) => inl(rowR[i]).r, tokens: tok(t.R, t.statesR), cur: cur.r });
+    const st = (states) => (states ? (i) => states[i] : null);
+    this.rt.left.setDecor({ cls: clsL, inline: (i) => inl(rowL[i]).l, tokens: tok(t.L, t.statesL), state: st(t.statesL), cur: cur.l });
+    this.rt.right.setDecor({ cls: clsR, inline: (i) => inl(rowR[i]).r, tokens: tok(t.R, t.statesR), state: st(t.statesR), cur: cur.r });
   }
 
   // Keeps the two editors aligned: the line at the top of one pane is matched
@@ -1410,8 +1563,9 @@ function shortcutsModal() {
     ['Find difference', 'Ctrl + Enter'], ['Next / previous change', 'Alt + ↓ / Alt + ↑  (or F7 / Shift + F7)'],
     ['Merge change to the right / left', 'Alt + → / Alt + ←'], ['Undo / redo a merge or transform', 'Ctrl + Z / Ctrl + Y'],
     ['Find in comparison', 'Ctrl + F'], ['Edit input', 'Ctrl + E'], ['Export', 'Ctrl + S'], ['Print', 'Ctrl + P'],
-    ['Open files', 'Ctrl + O'], ['New tab / close tab', 'Ctrl + T / Ctrl + W'], ['Switch tab', 'Ctrl + Tab, Ctrl + 1…9'],
-    ['Bigger / smaller text', 'Ctrl + Plus / Ctrl + Minus'], ['Preferences', 'Ctrl + ,'],
+    ['Deselect a change, close find', 'Esc'], ['Copy a whole side', 'Ctrl + A, Ctrl + C'],
+    ['Open files', 'Ctrl + O'], ['New tab / close tab', 'Ctrl + T / Ctrl + W'], ['Switch tab', 'Ctrl + Tab, Ctrl + Shift + Tab, Ctrl + 1…9'],
+    ['Bigger / smaller / normal text', 'Ctrl + Plus / Ctrl + Minus / Ctrl + 0'], ['Save a merge and close', 'Ctrl + S'], ['Preferences', 'Ctrl + ,'],
   ];
   openModal('Keyboard shortcuts', h('div.keys', null, keys.map(([a, b]) => [h('span', null, a), h('span', null, b)])));
 }
@@ -1440,6 +1594,8 @@ function renderTabs() {
     }, title,
       h('button.t-close', { title: 'Close tab (Ctrl+W)', onmousedown: (e) => e.stopPropagation(), onclick: (e) => { e.stopPropagation(); App.closeTab(t); } }, icon('x'))));
   }
+  const on = box.querySelector('.tab.active');
+  if (on && on.scrollIntoView) on.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   if (App.active) Host.post('title:' + tabTitle(App.active).join(' ⇄ '));
 }
 
@@ -1459,9 +1615,11 @@ const App = {
     this.show();
     Session.save();
   },
-  closeTab(tab) {
+  closeTab(tab, sure) {
     const i = this.tabs.indexOf(tab);
     if (i === -1) return;
+    if (tab.kind === 'merge' && !sure && mergeUnsaved(tab)) { confirmDiscardMerge(() => this.closeTab(tab, true)); return; }
+    Engine.cancel(tab);
     this.tabs.splice(i, 1);
     if (!this.tabs.length) {
       // a window opened for another program has nothing left to show: close it
@@ -1536,6 +1694,15 @@ const App = {
     });
     Host.on('open', (d) => openPaths(d.files || [], d.opts));
     Host.on('closing', async () => {
+      // a merge with decisions made is not thrown away without a question
+      const unsaved = this.tabs.find((t) => t.kind === 'merge' && mergeUnsaved(t));
+      if (unsaved) {
+        Host.post('hold');
+        if (document.querySelector('.overlay')) return;   // already asking
+        this.activate(unsaved);
+        confirmDiscardMerge(() => Host.post(this.info.transient ? 'exit:1' : 'destroy'));
+        return;
+      }
       Session.save.cancel();
       try { await Session.saveNow(); } catch (e) { /* closing anyway */ }
       Host.post('destroy');
@@ -1548,12 +1715,15 @@ const App = {
 
   // A merge handed over by git, Fork, ...: read the three versions and show the resolver.
   async openMerge(req) {
+    const failed = [];
     const read = async (path) => {
       if (!path) return newSide();
-      try { return await Files.read(path); } catch (e) { return Object.assign(newSide(), { name: baseName(path), path }); }
+      try { return await Files.read(path); }
+      catch (e) { failed.push(baseName(path) + ': ' + e.message); return Object.assign(newSide(), { name: baseName(path), path }); }
     };
     const [base, local, remote] = await Promise.all([read(req.base), read(req.local), read(req.remote)]);
     const tab = newMergeTab({ base, local, remote }, req.output);
+    if (failed.length) tab.merge.failed = failed;
     const first = this.tabs.length === 1 && this.tabs[0].kind === 'diff' && !this.tabs[0].left.text && !this.tabs[0].right.text ? this.tabs[0] : null;
     this.tabs.push(tab);
     if (first) this.tabs.splice(this.tabs.indexOf(first), 1);

@@ -1,5 +1,6 @@
 // Dev helper: capture a single top-level window (not the whole screen) to a PNG.
 //   shot <title-substring> <out.png> [--list] [--client]
+// Instead of a title: "class:<window class>", "pid:<process id>" or "hwnd:<handle>".
 // Also supports basic input for UI testing:
 //   shot <title> click <x> <y>        (client coords of the window, physical px)
 //   shot <title> key <vk> [mods]      (mods: c=ctrl s=shift a=alt)
@@ -45,6 +46,11 @@ static BOOL CALLBACK enum_proc(HWND h, LPARAM lp) {
     GetClassNameW(h, cls, 127);
     CharLowerW(cls);
     match = !wcscmp(cls, g_needle + 6);
+  } else if (!wcsncmp(g_needle, L"pid:", 4)) {
+    // "pid:<process id>" selects a window of one process (a message box of a program the test started)
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    match = pid == (DWORD)_wtoi(g_needle + 4);
   } else {
     match = wcsstr(lt, g_needle) != NULL;
   }

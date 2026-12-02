@@ -31,9 +31,7 @@
 
 #include "WebView2.h"
 
-#ifndef APP_VERSION
-#define APP_VERSION "1.2.2"
-#endif
+#include "version.h"
 
 namespace {
 
@@ -43,7 +41,7 @@ const wchar_t kWebViewGuid[] = L"{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
 
 enum : UINT { WM_APP_TASK = WM_APP + 1 };
 enum : ULONG_PTR { COPYDATA_OPEN = 0x4F50454E, COPYDATA_EVAL = 0x4556414C };
-enum : UINT_PTR { TIMER_CLOSE = 1 };
+enum : UINT_PTR { TIMER_CLOSE = 1, TIMER_CACHE = 2 };
 
 // ---------------------------------------------------------------- utilities
 
@@ -225,6 +223,23 @@ std::wstring lower(std::wstring s) {
   return s;
 }
 
+// System DLLs that are not on Windows' list of "known DLLs" would, as ordinary
+// imports, be looked for next to Differ.exe first - where anybody can put a
+// file of that name (think of a Downloads folder). They are loaded from
+// System32 by name instead, and the program imports nothing of theirs.
+template <typename Fn>
+Fn sysProc(const wchar_t* dll, const char* name) {
+  HMODULE mod = LoadLibraryExW(dll, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  return mod ? reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(mod, name))) : nullptr;
+}
+
+// Dark or light window frame (title bar buttons, border) to go with the theme.
+void setDarkFrame(HWND hwnd, BOOL dark) {
+  using Fn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+  static Fn fn = sysProc<Fn>(L"dwmapi.dll", "DwmSetWindowAttribute");
+  if (fn) fn(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
+}
+
 std::wstring fullPath(const std::wstring& p) {
   wchar_t buf[MAX_PATH * 4];
   DWORD n = GetFullPathNameW(p.c_str(), ARRAYSIZE(buf), buf, nullptr);
@@ -256,14 +271,13 @@ std::wstring appDataDir() {
   return dir;
 }
 
-bool readFile(const std::wstring& path, std::vector<BYTE>& out, ULONGLONG maxSize, DWORD* err, FILETIME* mtime = nullptr) {
+bool readFile(const std::wstring& path, std::vector<BYTE>& out, ULONGLONG maxSize, DWORD* err) {
   HANDLE h = CreateFileW(apiPath(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                          nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
   if (h == INVALID_HANDLE_VALUE) { if (err) *err = GetLastError(); return false; }
   LARGE_INTEGER size;
   if (!GetFileSizeEx(h, &size)) { if (err) *err = GetLastError(); CloseHandle(h); return false; }
   if (static_cast<ULONGLONG>(size.QuadPart) > maxSize) { if (err) *err = ERROR_FILE_TOO_LARGE; CloseHandle(h); return false; }
-  if (mtime) GetFileTime(h, nullptr, nullptr, mtime);
   out.resize(static_cast<size_t>(size.QuadPart));
   size_t done = 0;
   while (done < out.size()) {
@@ -278,31 +292,12 @@ bool readFile(const std::wstring& path, std::vector<BYTE>& out, ULONGLONG maxSiz
   return true;
 }
 
-bool writeRaw(const std::wstring& target, const BYTE* data, size_t size, DWORD attrs, DWORD* err);
+enum class Written { Ok, CannotCreate, Failed };
 
-// An existing file is replaced in one step, through a temporary file next to
-// it: a write that fails half way (disk full, share gone) leaves it as it was.
-bool writeFile(const std::wstring& path, const BYTE* data, size_t size, DWORD* err) {
-  std::wstring target = apiPath(path);
-  DWORD attrs = GetFileAttributesW(target.c_str());
-  if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
-    return writeRaw(target, data, size, FILE_ATTRIBUTE_NORMAL, err);
-  }
-  std::wstring tmp = target + L".differ-tmp";
-  if (writeRaw(tmp, data, size, FILE_ATTRIBUTE_NORMAL, nullptr) &&
-      ReplaceFileW(target.c_str(), tmp.c_str(), nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr)) {
-    return true;
-  }
-  DeleteFileW(tmp.c_str());
-  // No temporary file possible here (folder not writable, file open elsewhere):
-  // write in place. CREATE_ALWAYS wants the hidden / system attributes repeated.
-  DWORD keep = attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
-  return writeRaw(target, data, size, keep ? keep : FILE_ATTRIBUTE_NORMAL, err);
-}
-
-bool writeRaw(const std::wstring& target, const BYTE* data, size_t size, DWORD attrs, DWORD* err) {
+// attrs: CREATE_ALWAYS wants the hidden / system attributes of an existing file repeated.
+Written writeRaw(const std::wstring& target, const BYTE* data, size_t size, DWORD attrs, bool flush, DWORD* err) {
   HANDLE h = CreateFileW(target.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, attrs, nullptr);
-  if (h == INVALID_HANDLE_VALUE) { if (err) *err = GetLastError(); return false; }
+  if (h == INVALID_HANDLE_VALUE) { if (err) *err = GetLastError(); return Written::CannotCreate; }
   size_t done = 0;
   bool ok = true;
   while (done < size) {
@@ -311,8 +306,57 @@ bool writeRaw(const std::wstring& target, const BYTE* data, size_t size, DWORD a
     if (!WriteFile(h, data + done, chunk, &wrote, nullptr)) { if (err) *err = GetLastError(); ok = false; break; }
     done += wrote;
   }
+  if (ok && flush && !FlushFileBuffers(h)) { if (err) *err = GetLastError(); ok = false; }
   CloseHandle(h);
-  return ok;
+  return ok ? Written::Ok : Written::Failed;
+}
+
+// How many names (hard links) a file has; 1 when that cannot be told.
+DWORD linkCount(const std::wstring& target) {
+  HANDLE h = CreateFileW(target.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return 1;
+  BY_HANDLE_FILE_INFORMATION info{};
+  DWORD n = GetFileInformationByHandle(h, &info) ? info.nNumberOfLinks : 1;
+  CloseHandle(h);
+  return n;
+}
+
+// Saves a file. An existing one is replaced in one step, through a temporary
+// file next to it: a write that fails half way (disk full, share gone) leaves
+// the old content as it was. A file that is more than a plain file - a link
+// to another one, or one of several hard links - is written in place instead,
+// because replacing it would cut the link.
+bool writeFile(const std::wstring& path, const BYTE* data, size_t size, DWORD* err) {
+  std::wstring target = apiPath(path);
+  DWORD attrs = GetFileAttributesW(target.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+    return writeRaw(target, data, size, FILE_ATTRIBUTE_NORMAL, false, err) == Written::Ok;
+  }
+  DWORD keep = attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
+  DWORD inPlace = keep ? keep : FILE_ATTRIBUTE_NORMAL;
+  if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) || linkCount(target) > 1) {
+    return writeRaw(target, data, size, inPlace, false, err) == Written::Ok;
+  }
+  std::wstring tmp = target + L".differ-tmp";
+  Written w = writeRaw(tmp, data, size, FILE_ATTRIBUTE_NORMAL, true, err);
+  if (w == Written::Failed) { DeleteFileW(tmp.c_str()); return false; }   // the old file has not been touched
+  if (w == Written::CannotCreate) {
+    // no temporary file possible here (folder not writable, name taken): write in place
+    return writeRaw(target, data, size, inPlace, false, err) == Written::Ok;
+  }
+  if (ReplaceFileW(target.c_str(), tmp.c_str(), nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr)) return true;
+  DWORD e = GetLastError();
+  if (e == ERROR_UNABLE_TO_MOVE_REPLACEMENT || e == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2) {
+    // the old file is already out of the way: finish the job
+    if (MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+    if (err) *err = GetLastError();
+    return false;   // the new content stays in "<name>.differ-tmp"
+  }
+  // The old file is still in place (it is open in another program, or files
+  // cannot be replaced on this volume): drop the temporary file and write in place.
+  DeleteFileW(tmp.c_str());
+  return writeRaw(target, data, size, inPlace, false, err) == Written::Ok;
 }
 
 std::wstring errorText(DWORD code) {
@@ -358,25 +402,32 @@ int g_exitCode = 0;           // what the caller gets back (a merge reports 0 on
 
 // Files handed over by a caller are read right away: tools such as git or
 // Fork delete their temporary files as soon as the process they started returns.
+// The copy is handed out once, to the read that follows; one that is never
+// asked for is dropped after a while.
 struct CachedFile {
   std::wstring key;
   std::vector<BYTE> data;
+  ULONGLONG born;
 };
 std::vector<CachedFile> g_fileCache;
+const ULONGLONG kCacheLifeMs = 120000;
 std::vector<std::wstring> g_granted;  // paths the user picked (lower-case)
 
 bool g_pageReady = false;
 std::vector<std::wstring> g_pendingOpen;   // "open" messages from other launches that arrived before the page was ready
 bool g_closeConfirmed = false;
+bool g_closing = false;       // the page has been asked to wrap up: the window is about to go
 bool g_dark = false;
 COLORREF g_bg = RGB(0xee, 0xf1, 0xf0);
 bool g_lastMaximized = false;
+bool g_restoring = false;     // the saved window placement is being applied
 // The browser profile is normally shared by every Differ window. Attaching to
 // it fails when the process that owns it runs in a different security context
 // (for instance an elevated Differ next to a normal one); such a window then
 // gets a profile of its own instead of an error.
 bool g_altProfile = false;
 void startWebView();
+void restartWebView();
 
 std::vector<std::function<void()>> g_tasks;
 
@@ -401,11 +452,13 @@ void postJson(const std::wstring& json) {
   if (g_wv && g_pageReady) g_wv->PostWebMessageAsJson(json.c_str());
 }
 
-void sendWindowState() {
+// active: 1 / 0 when the caller knows (WM_ACTIVATE says so before the foreground window has changed), -1 to look it up.
+void sendWindowState(int active = -1) {
+  if (active < 0) active = GetForegroundWindow() == g_hwnd;
   std::wstring j = L"{\"type\":\"win\",\"maximized\":";
   j += IsZoomed(g_hwnd) ? L"true" : L"false";
   j += L",\"active\":";
-  j += (GetForegroundWindow() == g_hwnd) ? L"true" : L"false";
+  j += active ? L"true" : L"false";
   j += L"}";
   postJson(j);
 }
@@ -432,11 +485,18 @@ void loadAssets() {
   DWORD rawSize;
   memcpy(&rawSize, p + 4, 4);
   g_assetBlob.resize(rawSize);
+  using CreateFn = BOOL(WINAPI*)(DWORD, void*, DECOMPRESSOR_HANDLE*);
+  using DecompressFn = BOOL(WINAPI*)(DECOMPRESSOR_HANDLE, LPCVOID, SIZE_T, PVOID, SIZE_T, PSIZE_T);
+  using CloseFn = BOOL(WINAPI*)(DECOMPRESSOR_HANDLE);
+  auto createDecompressor = sysProc<CreateFn>(L"cabinet.dll", "CreateDecompressor");
+  auto decompress = sysProc<DecompressFn>(L"cabinet.dll", "Decompress");
+  auto closeDecompressor = sysProc<CloseFn>(L"cabinet.dll", "CloseDecompressor");
+  if (!createDecompressor || !decompress || !closeDecompressor) return;
   DECOMPRESSOR_HANDLE dh = nullptr;
-  if (!CreateDecompressor(COMPRESS_ALGORITHM_LZMS, nullptr, &dh)) return;
+  if (!createDecompressor(COMPRESS_ALGORITHM_LZMS, nullptr, &dh)) return;
   SIZE_T got = 0;
-  BOOL ok = Decompress(dh, const_cast<BYTE*>(p + 8), size - 8, g_assetBlob.data(), rawSize, &got);
-  CloseDecompressor(dh);
+  BOOL ok = decompress(dh, p + 8, size - 8, g_assetBlob.data(), rawSize, &got);
+  closeDecompressor(dh);
   if (!ok || got != rawSize) { g_assetBlob.clear(); return; }
 
   const BYTE* q = g_assetBlob.data();
@@ -481,6 +541,7 @@ const wchar_t* mimeFor(const std::wstring& path) {
 using ReqArgs = ICoreWebView2WebResourceRequestedEventArgs;
 
 void respond(ReqArgs* args, int status, const wchar_t* reason, const std::wstring& headers, const void* data, size_t size) {
+  if (!g_env) return;   // the window is being torn down (a dialog can still be returning)
   Ptr<IStream> stream;
   if (size) stream = Ptr<IStream>::attach(SHCreateMemStream(static_cast<const BYTE*>(data), static_cast<UINT>(size)));
   Ptr<ICoreWebView2WebResourceResponse> resp;
@@ -599,12 +660,24 @@ std::wstring showSaveDialog(const std::wstring& title, const std::wstring& name,
 
 // --------------------------------------------------------------- API routes
 
+void purgeFileCache() {
+  ULONGLONG now = GetTickCount64();
+  for (size_t i = g_fileCache.size(); i-- > 0;) {
+    if (now - g_fileCache[i].born >= kCacheLifeMs) g_fileCache.erase(g_fileCache.begin() + static_cast<std::ptrdiff_t>(i));
+  }
+  if (g_fileCache.empty()) KillTimer(g_hwnd, TIMER_CACHE);
+}
+
+// (Files above 64 MB are not copied: they are read when the page asks for them.)
 void cacheFile(const std::wstring& path) {
+  purgeFileCache();
   CachedFile f;
   f.key = lower(fullPath(path));
+  f.born = GetTickCount64();
   if (!readFile(path, f.data, 64ull << 20, nullptr)) return;
+  SetTimer(g_hwnd, TIMER_CACHE, static_cast<UINT>(kCacheLifeMs), nullptr);
   for (auto& c : g_fileCache) {
-    if (c.key == f.key) { c.data.swap(f.data); return; }
+    if (c.key == f.key) { c.data.swap(f.data); c.born = f.born; return; }
   }
   g_fileCache.push_back(std::move(f));
 }
@@ -624,8 +697,7 @@ void apiRead(ReqArgs* args, const std::wstring& query) {
     return respondError(args, 400, L"That is a folder, not a file");
   std::vector<BYTE> data;
   DWORD err = 0;
-  FILETIME mtime{};
-  if (!readFile(path, data, 512ull << 20, &err, &mtime)) {
+  if (!readFile(path, data, 512ull << 20, &err)) {
     if (err == ERROR_FILE_TOO_LARGE) return respondError(args, 413, L"File is larger than 512 MB");
     return respondError(args, err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ? 404 : 500, errorText(err));
   }
@@ -648,16 +720,30 @@ void apiStartup(ReqArgs* args) {
   std::wstring j = L"{\"files\":" + jsonArray(g_startFiles) + L",\"dev\":" + (g_dev ? L"true" : L"false") +
                    L",\"version\":" + jsonStr(widen(APP_VERSION)) + L",\"runtime\":" + jsonStr(ver.str()) +
                    L",\"maximized\":" + (IsZoomed(g_hwnd) ? L"true" : L"false") +
-                   L",\"transient\":" + (g_transient ? L"true" : L"false") + L",\"title\":" + jsonStr(g_title) +
+                   L",\"transient\":" + (g_transient ? L"true" : L"false") +
                    L",\"opts\":{" + g_openOpts + L"}";
   g_openOpts.clear();
   wchar_t exe[MAX_PATH * 2];
   DWORD exeLen = GetModuleFileNameW(nullptr, exe, ARRAYSIZE(exe));
   j += L",\"exe\":" + jsonStr(std::wstring(exe, exeLen));
+  // the folder for temporary files: what tools hand over from there is not worth remembering as "recent"
+  // (in both spellings: the environment often has the short 8.3 form, callers may pass either)
+  wchar_t tmp[MAX_PATH + 2], tmpLong[MAX_PATH * 2];
+  DWORD tmpLen = GetTempPathW(ARRAYSIZE(tmp), tmp);
+  std::vector<std::wstring> temps;
+  if (tmpLen && tmpLen < ARRAYSIZE(tmp)) {
+    temps.push_back(std::wstring(tmp, tmpLen));
+    DWORD longLen = GetLongPathNameW(tmp, tmpLong, ARRAYSIZE(tmpLong));
+    if (longLen && longLen < ARRAYSIZE(tmpLong) && temps[0] != tmpLong) temps.push_back(std::wstring(tmpLong, longLen));
+  }
+  j += L",\"temp\":" + jsonArray(temps);
+  UINT32 browserPid = 0;
+  if (g_dev && g_wv && SUCCEEDED(g_wv->get_BrowserProcessId(&browserPid))) j += L",\"browserPid\":" + std::to_wstring(browserPid);
   if (g_merge.on) {
     j += L",\"merge\":{\"base\":" + jsonStr(g_merge.base) + L",\"local\":" + jsonStr(g_merge.local) +
          L",\"remote\":" + jsonStr(g_merge.remote) + L",\"output\":" + jsonStr(g_merge.output) + L"}";
-    g_merge.on = false;   // a reload of the page must not start the merge over
+    // (kept for the life of the window: if the page has to be reloaded - its
+    // process died - the merge starts over instead of leaving an empty window)
   }
   j += L"}";
   g_startFiles.clear();
@@ -739,7 +825,7 @@ void serveStatic(ReqArgs* args, const std::wstring& path) {
   std::wstring rel = path.size() > 1 ? path.substr(1) : L"index.html";
   if (rel.find(L"..") != std::wstring::npos) return respond(args, 404, L"Not Found", L"", nullptr, 0);
   std::wstring headers = std::wstring(L"Content-Type: ") + mimeFor(rel) + L"\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff";
-  if (mimeFor(rel)[5] == L'h')  // text/html
+  if (wcsncmp(mimeFor(rel), L"text/html", 9) == 0)
     headers += L"\r\nContent-Security-Policy: default-src 'self'; script-src 'self' blob:; worker-src 'self' blob:; "
                L"style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; "
                L"object-src 'none'; base-uri 'none'; form-action 'none'";
@@ -794,7 +880,7 @@ void applyTheme(bool dark, COLORREF bg) {
   g_dark = dark;
   g_bg = bg;
   BOOL v = dark ? TRUE : FALSE;
-  DwmSetWindowAttribute(g_hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &v, sizeof(v));
+  setDarkFrame(g_hwnd, v);
   Ptr<ICoreWebView2Controller2> c2 = g_ctrl.as<ICoreWebView2Controller2>(IID_ICoreWebView2Controller2);
   if (c2) {
     COREWEBVIEW2_COLOR c{255, GetRValue(bg), GetGValue(bg), GetBValue(bg)};
@@ -827,6 +913,10 @@ HRESULT onWebMessage(ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* a
   } else if (m == L"destroy") {
     g_closeConfirmed = true;
     PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
+  } else if (m == L"hold") {
+    // the page is dealing with the close request (a question to the user, a long save): do not force it
+    KillTimer(g_hwnd, TIMER_CLOSE);
+    g_closing = false;
   } else if (m == L"drag") {
     ReleaseCapture();
     PostMessageW(g_hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
@@ -1107,6 +1197,7 @@ HRESULT onControllerCreated(HRESULT hr, ICoreWebView2Controller* ctrl) {
             COREWEBVIEW2_PROCESS_FAILED_KIND kind;
             a->get_ProcessFailedKind(&kind);
             if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED) postTask([] { if (g_wv) g_wv->Reload(); });
+            else if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED) postTask(restartWebView);
             return S_OK;
           }).get(), &tok);
   if (auto wv11 = g_wv.as<ICoreWebView2_11>(IID_ICoreWebView2_11)) {
@@ -1126,6 +1217,20 @@ HRESULT onControllerCreated(HRESULT hr, ICoreWebView2Controller* ctrl) {
   return S_OK;
 }
 
+// The browser process behind the window is gone (it crashed or was ended): the
+// page cannot come back by itself. Start over with a fresh one; a main window
+// then restores its session, a merge starts again.
+void restartWebView() {
+  static int restarts = 0;
+  g_pageReady = false;
+  if (g_ctrl) g_ctrl->Close();
+  g_wv.reset();
+  g_ctrl.reset();
+  g_env.reset();
+  if (++restarts > 3) { fatal(L"The WebView2 Runtime keeps stopping, so Differ cannot continue."); return; }
+  startWebView();
+}
+
 void startWebView() {
   std::wstring dll;
   if (!findRuntimeDll(dll)) {
@@ -1134,7 +1239,8 @@ void startWebView() {
           L"https://developer.microsoft.com/microsoft-edge/webview2/");
     return;
   }
-  HMODULE mod = LoadLibraryExW(dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+  // by full path; what it needs itself comes from its own folder or System32
+  HMODULE mod = LoadLibraryExW(dll.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
   using CreateFn = HRESULT(STDAPICALLTYPE*)(bool, int, PCWSTR, IUnknown*, ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*);
   CreateFn create = mod ? reinterpret_cast<CreateFn>(reinterpret_cast<void*>(GetProcAddress(mod, "CreateWebViewEnvironmentWithOptionsInternal"))) : nullptr;
   if (!create) { fatal(L"The installed WebView2 Runtime could not be loaded."); return; }
@@ -1223,6 +1329,27 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           top += GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
         }
         p->rgrc[0].top = top;
+        if (IsZoomed(hwnd)) {
+          // A window that covers its whole monitor counts as full screen, and an
+          // auto-hide taskbar then stays hidden: leave it a strip to slide in from.
+          APPBARDATA abd{};
+          abd.cbSize = sizeof(abd);
+          MONITORINFO mi{sizeof(mi)};
+          if ((SHAppBarMessage(ABM_GETSTATE, &abd) & ABS_AUTOHIDE) &&
+              GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+            for (UINT edge : {ABE_LEFT, ABE_TOP, ABE_RIGHT, ABE_BOTTOM}) {
+              APPBARDATA bar{};
+              bar.cbSize = sizeof(bar);
+              bar.uEdge = edge;
+              bar.rc = mi.rcMonitor;
+              if (!SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &bar)) continue;
+              if (edge == ABE_LEFT) p->rgrc[0].left += 2;
+              else if (edge == ABE_TOP) p->rgrc[0].top += 2;
+              else if (edge == ABE_RIGHT) p->rgrc[0].right -= 2;
+              else p->rgrc[0].bottom -= 2;
+            }
+          }
+        }
         return 0;
       }
       break;
@@ -1241,7 +1368,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       break;
 
     case WM_ACTIVATE:
-      sendWindowState();
+      sendWindowState(LOWORD(wp) != WA_INACTIVE);
       if (LOWORD(wp) != WA_INACTIVE && g_ctrl) g_ctrl->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
       break;
 
@@ -1258,6 +1385,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_DPICHANGED: {
+      // While the saved placement is restored the window lands on its monitor
+      // with the size it had there: scaling it again would grow or shrink it on every start.
+      if (g_restoring) return 0;
       auto* r = reinterpret_cast<RECT*>(lp);
       SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
       return 0;
@@ -1285,6 +1415,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       std::wstring payload(static_cast<const wchar_t*>(cds->lpData), cds->cbData / sizeof(wchar_t));
       while (!payload.empty() && payload.back() == L'\0') payload.pop_back();
       if (cds->dwData == COPYDATA_OPEN) {
+        // On the way out: the launcher must open a window of its own, or its files would be lost with this one.
+        if (g_closing) return FALSE;
         // One path per line; a line starting with '?' carries the options of that launch.
         std::vector<std::wstring> files;
         std::wstring opts;
@@ -1300,7 +1432,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
         SetForegroundWindow(hwnd);
-        for (auto& f : files) cacheFile(f);
+        for (size_t i = 0; i < files.size() && i < 2; ++i) cacheFile(files[i]);   // a comparison is two files: the page opens no more
         openFilesInPage(files, opts);
         return TRUE;
       }
@@ -1323,8 +1455,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_CLOSE:
-      // Give the page a moment to flush its session to storage before we go.
+      // The page goes first: it saves its session, or asks whether an unsaved
+      // merge may be discarded. It answers "destroy" (go ahead), or "hold"
+      // (busy with it, do not force the close). A page that does not answer
+      // at all - hung, crashed - is not waited for.
       if (g_pageReady && !g_closeConfirmed) {
+        g_closing = true;
         postJson(L"{\"type\":\"closing\"}");
         SetTimer(hwnd, TIMER_CLOSE, 1500, nullptr);
         return 0;
@@ -1338,6 +1474,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         DestroyWindow(hwnd);
         return 0;
       }
+      if (wp == TIMER_CACHE) { purgeFileCache(); return 0; }
       break;
 
     case WM_DESTROY:
@@ -1378,7 +1515,8 @@ bool sendCopyData(HWND target, ULONG_PTR kind, const std::wstring& payload) {
   cds.cbData = static_cast<DWORD>((payload.size() + 1) * sizeof(wchar_t));
   cds.lpData = const_cast<wchar_t*>(payload.c_str());
   DWORD_PTR result = 0;
-  return SendMessageTimeoutW(target, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds), SMTO_ABORTIFHUNG, 5000, &result) && result;
+  // (the receiver reads the files before it answers, which can take a moment on a slow share)
+  return SendMessageTimeoutW(target, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds), SMTO_ABORTIFHUNG, 15000, &result) && result;
 }
 
 }  // namespace
@@ -1507,15 +1645,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int showCmd) {
   wc.lpszClassName = cls;
   RegisterClassExW(&wc);
 
-  g_hwnd = CreateWindowExW(0, cls, kAppName, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 860,
+  // With a saved placement the window is created where it was: it then starts
+  // with the scaling of that monitor instead of being moved (and rescaled) there.
+  const RECT& nr = st.wp.rcNormalPosition;
+  g_hwnd = CreateWindowExW(0, cls, kAppName, WS_OVERLAPPEDWINDOW,
+                           haveState ? nr.left : CW_USEDEFAULT, haveState ? nr.top : CW_USEDEFAULT,
+                           haveState ? nr.right - nr.left : 1280, haveState ? nr.bottom - nr.top : 860,
                            nullptr, nullptr, inst, nullptr);
   if (!g_hwnd) return 1;
-  BOOL dark = g_dark;
-  DwmSetWindowAttribute(g_hwnd, 20, &dark, sizeof(dark));
+  setDarkFrame(g_hwnd, g_dark);
 
   if (haveState) {
     if (showCmd != SW_SHOWNORMAL && showCmd != SW_SHOWDEFAULT) st.wp.showCmd = static_cast<UINT>(showCmd);
+    g_restoring = true;
     SetWindowPlacement(g_hwnd, &st.wp);
+    g_restoring = false;
   } else {
     // First run: a comfortable size, centred on the current monitor.
     UINT dpi = GetDpiForWindow(g_hwnd);
@@ -1531,7 +1675,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int showCmd) {
   g_lastMaximized = IsZoomed(g_hwnd) != 0;
   UpdateWindow(g_hwnd);
 
-  for (auto& f : g_startFiles) { grant(f); cacheFile(f); }
+  for (size_t i = 0; i < g_startFiles.size(); ++i) { grant(g_startFiles[i]); if (i < 2) cacheFile(g_startFiles[i]); }
   if (g_merge.on) {
     for (auto* p : {&g_merge.base, &g_merge.local, &g_merge.remote}) {
       if (!p->empty()) { grant(*p); cacheFile(*p); }

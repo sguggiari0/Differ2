@@ -174,7 +174,7 @@ class DiffView {
     el.style.height = '';
     el.append(frag);
     this.live.add(c);
-    this._miniDirty = true;
+    this._miniMoved = true;   // real row heights replace estimates: the marks may have shifted
     if (this.findState) this._applyFind(c);
   }
 
@@ -579,17 +579,19 @@ class DiffView {
     const dpr = window.devicePixelRatio || 1;
     const cv = this.canvas;
     if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); this._miniDirty = true; }
-    const css = getComputedStyle(document.documentElement);
+    const sh = this.scroller.scrollHeight;
+    if (this._miniMoved) { this._miniMoved = false; if (sh !== this._miniHeight) this._miniDirty = true; }
     if (this._miniDirty || !this._marks) {
-      // marks layer: one stripe per changed block, left half = removals, right half = additions
+      // marks layer: left half = removals, right half = additions. Blocks are
+      // collected per pixel row first, so a hundred thousand of them cost a
+      // few thousand rectangles.
       this._miniDirty = false;
+      this._miniHeight = sh;
       const mk = this._marks || (this._marks = document.createElement('canvas'));
       mk.width = cv.width;
       mk.height = cv.height;
       const g = mk.getContext('2d');
-      g.setTransform(dpr, 0, 0, dpr, 0, 0);
-      g.clearRect(0, 0, W, H);
-      const sh = this.scroller.scrollHeight;
+      g.clearRect(0, 0, mk.width, mk.height);
       const n = this.chunkEls.length;
       const nb = this.m.res.blocks.length / 6;
       if (sh > 0 && n > 0 && nb > 0) {
@@ -602,14 +604,27 @@ class DiffView {
           const cnt = Math.min(total, (c + 1) * CHUNK) - c * CHUNK;
           return tops[c] + ((k - c * CHUNK) / cnt) * (tops[c + 1] - tops[c]);
         };
-        const del = css.getPropertyValue('--c-del-hl').trim(), add = css.getPropertyValue('--c-add-hl').trim();
         const blocks = this.m.res.blocks;
-        const scale = H / sh;
+        const hp = mk.height, scale = hp / sh, minH = Math.max(2, Math.round(2 * dpr));
+        const rows = new Uint8Array(hp);   // bit 0: something removed here, bit 1: something added
         for (let b = 0; b < nb; b++) {
-          const y0 = pos(this.blockItem[b]) * scale, y1 = pos(this.blockEnd[b]) * scale;
-          const hgt = Math.max(2, y1 - y0);
-          if (blocks[b * 6 + 3] > blocks[b * 6 + 2]) { g.fillStyle = del; g.fillRect(2, y0, 5.5, hgt); }
-          if (blocks[b * 6 + 5] > blocks[b * 6 + 4]) { g.fillStyle = add; g.fillRect(8.5, y0, 5.5, hgt); }
+          const bits = (blocks[b * 6 + 3] > blocks[b * 6 + 2] ? 1 : 0) | (blocks[b * 6 + 5] > blocks[b * 6 + 4] ? 2 : 0);
+          const y0 = Math.min(hp - 1, Math.floor(pos(this.blockItem[b]) * scale));
+          const y1 = Math.min(hp, Math.max(y0 + minH, Math.ceil(pos(this.blockEnd[b]) * scale)));
+          for (let y = y0; y < y1; y++) rows[y] |= bits;
+        }
+        const css = getComputedStyle(document.documentElement);
+        const colors = [css.getPropertyValue('--c-del-hl').trim(), css.getPropertyValue('--c-add-hl').trim()];
+        for (let bit = 0; bit < 2; bit++) {
+          g.fillStyle = colors[bit];
+          const x = (bit ? 8.5 : 2) * dpr, w = 5.5 * dpr;
+          for (let y = 0; y < hp;) {
+            if (!(rows[y] & (1 << bit))) { y++; continue; }
+            let e = y + 1;
+            while (e < hp && (rows[e] & (1 << bit))) e++;
+            g.fillRect(x, y, w, e - y);
+            y = e;
+          }
         }
       }
     }
@@ -640,7 +655,7 @@ class DiffView {
     if (!query || !this.m) return 0;
     const { L, R, res } = this.m;
     const q = matchCase ? query : query.toLowerCase();
-    const rows = [], sides = [], starts = [];
+    const rows = [], sides = [], starts = [], ends = [];
     const unified = this.m.layout === 'unified';
     const E = DiffEngine;
     let anyCase = null;
@@ -650,12 +665,15 @@ class DiffView {
         // lower-casing changed the length (a few letters do that): positions must come from the text itself
         anyCase = anyCase || new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
         anyCase.lastIndex = 0;
-        for (let mt; (mt = anyCase.exec(text)) !== null && rows.length < 50000;) { rows.push(row); sides.push(side); starts.push(mt.index); }
+        for (let mt; (mt = anyCase.exec(text)) !== null && rows.length < 50000;) {
+          if (!mt[0].length) { anyCase.lastIndex++; continue; }
+          rows.push(row); sides.push(side); starts.push(mt.index); ends.push(mt.index + mt[0].length);
+        }
         return;
       }
       let p = t.indexOf(q);
       while (p !== -1 && rows.length < 50000) {
-        rows.push(row); sides.push(side); starts.push(p);
+        rows.push(row); sides.push(side); starts.push(p); ends.push(p + q.length);
         p = t.indexOf(q, p + q.length);
       }
     };
@@ -665,7 +683,7 @@ class DiffView {
       const once = unified && res.li[r] !== -1 && (res.type[r] === E.ROW_EQUAL || res.type[r] === E.ROW_IGNORED);
       if (res.ri[r] !== -1 && !once) scan(R[res.ri[r]], r, 1);
     }
-    this.findState = { query, matchCase, len: q.length, rows, sides, starts, cur: -1 };
+    this.findState = { query, matchCase, rows, sides, starts, ends, cur: -1 };
     this._refind();
     return rows.length;
   }
@@ -725,11 +743,12 @@ class DiffView {
       for (const i of ms) {
         const code = this._codeEl(el, f.sides[i]);
         if (!code) continue;
-        const r = this._rangeIn(code, f.starts[i], f.starts[i] + f.len);
+        const r = this._rangeIn(code, f.starts[i], f.ends[i]);
         if (r) { this._hlAll.add(r); list.push(r); }
       }
     }
     if (list.length) this.findRanges.set(c, list);
+    this._markCurrent(false);   // the current match may be in the chunk that was just drawn again
   }
 
   _clearFindRanges() {
@@ -738,15 +757,22 @@ class DiffView {
     this._hlAll = this._hlCur = null;
   }
 
-  _markCurrent() {
+  // reveal: with line wrap off, also scroll sideways until the match can be seen
+  _markCurrent(reveal) {
     const f = this.findState;
     if (!f || f.cur < 0 || !this._hlCur) return;
     this._hlCur.clear();
     const k = this._itemOfRow(f.rows[f.cur], f.sides[f.cur]);
     const el = k >= 0 ? this._rowEl(k) : null;
     const code = el ? this._codeEl(el, f.sides[f.cur]) : null;
-    const r = code ? this._rangeIn(code, f.starts[f.cur], f.starts[f.cur] + f.len) : null;
-    if (r) this._hlCur.add(r);
+    const r = code ? this._rangeIn(code, f.starts[f.cur], f.ends[f.cur]) : null;
+    if (!r) return;
+    this._hlCur.add(r);
+    if (reveal && this.hbar.style.display !== 'none') {
+      const rr = r.getBoundingClientRect(), cr = code.getBoundingClientRect();
+      const hx = this.hbar.scrollLeft, x = rr.left - cr.left + hx;   // where the match starts in the unscrolled line
+      if (x < hx + 20 || x + rr.width > hx + cr.width - 20) this.hbar.scrollLeft = Math.max(0, x - Math.round(cr.width / 3));
+    }
   }
 
   // Moves to the next / previous match. Returns its 0-based index or -1.
@@ -775,7 +801,7 @@ class DiffView {
       k = this._itemOfRow(f.rows[f.cur], f.sides[f.cur]);
     }
     if (k >= 0) this.revealItem(k, false);
-    this._markCurrent();
+    this._markCurrent(true);
     return f.cur;
   }
 }

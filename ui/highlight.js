@@ -377,8 +377,17 @@ const Highlighter = (() => {
 
   function markdown(line, state, out) {
     const push = out ? (s, e, c) => out.push(s, e, c) : () => {};
-    if (/^\s*(```|~~~)/.test(line)) { push(0, line.length, 'm'); return state === 1 ? 0 : 1; }
-    if (state === 1) { if (line.length) push(0, line.length, 's'); return 1; }
+    // Fenced code. The state remembers which fence opened it (` or ~, and how
+    // long): only one of the same kind, at least as long and with nothing
+    // after it, closes it - so a ``` line inside a ~~~~ block is just text.
+    const fence = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (state !== 0) {
+      const tilde = (state - 1) % 2 === 1, len = 3 + ((state - 1) >> 1);
+      if (fence && (fence[1][0] === '~') === tilde && fence[1].length >= len && !/\S/.test(line.slice(fence[0].length))) { push(0, line.length, 'm'); return 0; }
+      if (line.length) push(0, line.length, 's');
+      return state;
+    }
+    if (fence) { push(0, line.length, 'm'); return 1 + (fence[1][0] === '~' ? 1 : 0) + 2 * Math.min(fence[1].length - 3, 100); }
     if (!out) return 0;
     if (/^\s{0,3}#{1,6}\s/.test(line)) { push(0, line.length, 'k'); return 0; }
     if (/^\s*>/.test(line)) { push(0, line.length, 'c'); return 0; }

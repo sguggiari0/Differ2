@@ -33,6 +33,13 @@ g++ -std=c++17 -Os -municode -mwindows \
   -Ithird_party/webview2 \
   src/main.cpp src/slim.cpp build/app.res.o -o "$OUT" \
   -static -s -Wl,--gc-sections \
-  -lole32 -loleaut32 -lshell32 -lshlwapi -ladvapi32 -ldwmapi -lcabinet -luuid -luser32 -lgdi32
+  -lole32 -loleaut32 -lshell32 -lshlwapi -ladvapi32 -luuid -luser32 -lgdi32
+
+# Only DLLs on Windows' "known DLLs" list (always loaded from System32) may be
+# imports: anything else would be looked up next to the exe first. main.cpp
+# loads dwmapi.dll and cabinet.dll from System32 by hand for that reason.
+if objdump -p "$OUT" | grep "DLL Name" | grep -viE "ADVAPI32|GDI32|KERNEL32|SHELL32|SHLWAPI|USER32|ole32|OLEAUT32|api-ms-win-crt-" ; then
+  echo "error: $OUT imports the DLL(s) above, which Windows would load from the folder of the exe"; exit 1
+fi
 
 ls -la "$OUT"

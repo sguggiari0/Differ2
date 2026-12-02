@@ -32,6 +32,29 @@ function newMergeTab(sides, output) {
   return t;
 }
 
+// A merge whose decisions or hand edits would be lost if it were closed now.
+function mergeUnsaved(tab) {
+  const m = tab.merge;
+  if (!m || tab.saved || m.failed) return false;
+  return m.choices.some((c) => c !== null) || (m.editing && m.edited !== m.editedFrom);
+}
+function confirmDiscardMerge(discard) {
+  const dlg = openModal('Discard this merge?', h('p', null, 'What you decided here has not been saved. Closing now leaves the file unmerged.'), [
+    h('span.sp'),
+    h('button.btn', { onclick: () => dlg.close() }, 'Keep working'),
+    h('button.btn.danger', { onclick: () => { dlg.close(); discard(); } }, 'Discard and close'),
+  ]);
+}
+// Whether the merged text ends with a line end. That is merged like any other
+// change: the side that changed it against the base decides. A side without
+// any text has no say.
+function mergeFinalNewline(base, local, remote) {
+  const nl = (t) => t.endsWith('\n');
+  if (!local) return nl(remote);
+  if (!remote) return nl(local);
+  return base && nl(local) === nl(base) ? nl(remote) : nl(local);
+}
+
 const MERGE_CHOICES = {
   local: [['local', 'Keep change'], ['base', 'Use base']],
   remote: [['remote', 'Keep change'], ['base', 'Use base']],
@@ -72,8 +95,8 @@ class MergeView {
   prefsChanged() { this.render(); }
 
   sideName(side) {
-    const s = this.m[side];
-    return plural(DiffEngine.splitLines(s.text).lines.length, 'line');
+    const m = this.m;
+    return plural((side === 'local' ? m.L : side === 'remote' ? m.R : m.B).length, 'line');
   }
 
   choiceOf(i) {
@@ -95,6 +118,12 @@ class MergeView {
   renderTop() {
     const m = this.m, n = this.counts();
     this.notes.textContent = '';
+    if (m.failed) {
+      this.notes.append(h('span.note.warn', null, 'This merge cannot start'));
+      this.editBtn.textContent = 'Edit result';
+      this.prevBtn.disabled = this.nextBtn.disabled = this.editBtn.disabled = this.saveBtn.disabled = true;
+      return;
+    }
     if (m.editing) {
       this.notes.append(h('span.note', null, 'Editing the result by hand'));
     } else {
@@ -116,8 +145,14 @@ class MergeView {
     const top = this.body.scrollTop;
     this.body.textContent = '';
     this.body.classList.toggle('editing', m.editing);
+    if (m.failed) {
+      // never show an unreadable version as "everything was deleted", and never write a result made from it
+      this.body.append(h('div.empty-diff', null, icon('file'), h('div.big', null, 'A file could not be read'),
+        m.failed.map((x) => h('div', null, x)), h('div', null, 'Nothing has been written. Close this window and try again.')));
+      return;
+    }
     if (m.editing) {
-      this.editor = new CodePane({ onInput: (text) => { m.edited = text; } });
+      this.editor = new CodePane({ onInput: (text) => { m.edited = text; this.tab.saved = false; } });
       this.editor.setWrap(!Prefs.data.nowrap);
       this.editor.setText(m.edited);
       this.body.append(this.editor.el);
@@ -157,7 +192,7 @@ class MergeView {
       for (let k = from; k < to; k++) el.append(this.lineEl('l', k));
     } else {
       for (let k = from; k < from + 3; k++) el.append(this.lineEl('l', k));
-      el.append(h('div.fold', { title: 'Show hidden lines', onclick: () => { m.expanded.add(i); this.render(); } }, icon('fold'), plural(len - 6, 'unchanged line')));
+      el.append(h('div.fold', { title: 'Show hidden lines', onclick: () => { m.expanded.add(i); el.replaceWith(this.sameEl(c, i)); } }, icon('fold'), plural(len - 6, 'unchanged line')));
       for (let k = to - 3; k < to; k++) el.append(this.lineEl('l', k));
     }
     return el;
@@ -179,15 +214,25 @@ class MergeView {
     if (conflict && !choice) {
       // both versions next to each other, differences marked
       const lp = m.L.slice(c.local[0], c.local[1]), rp = m.R.slice(c.remote[0], c.remote[1]);
+      // (the highlighter's state at each of those lines, so a conflict inside a comment is coloured as one)
+      const part = (states, range) => (states ? (states.subarray ? states.subarray(range[0], range[1]) : states.slice(range[0], range[1])) : null);
       const table = staticDiffTable({
         L: lp, R: rp, res: DiffEngine.diffLines(lp, rp, {}), layout: 'split', precision: 'smart', prep: null,
-        lang: m.lang, statesL: null, statesR: null, context: 3, numL0: c.local[0], numR0: c.remote[0],
+        lang: m.lang, statesL: part(m.statesL, c.local), statesR: part(m.statesR, c.remote), context: 3, numL0: c.local[0], numR0: c.remote[0],
       }, { onlyChanges: false });
       table.classList.add('mg-table');
       body.append(h('div.mg-cols', null, h('span.src.l', null, 'Local'), h('span.src.r', null, 'Remote')), table);
       if (!lp.length || !rp.length) body.append(h('div.mg-empty', null, (lp.length ? 'Remote' : 'Local') + ' deleted these lines.'));
     } else {
-      const add = (side, range, cls) => { for (let k = range[0]; k < range[1]; k++) body.append(this.lineEl(side, k, cls)); };
+      // a very long stretch (a file rewritten on one side) shows its start and end; the rest on request
+      const add = (side, range, cls) => {
+        const len = range[1] - range[0], key = i + side;
+        if (len <= 400 || m.expanded.has(key)) { for (let k = range[0]; k < range[1]; k++) body.append(this.lineEl(side, k, cls)); return; }
+        for (let k = range[0]; k < range[0] + 100; k++) body.append(this.lineEl(side, k, cls));
+        body.append(h('div.fold', { title: 'Show hidden lines', onclick: () => { m.expanded.add(key); el.replaceWith(this.chunkEl(c, i, conflictNo)); } },
+          icon('fold'), plural(len - 200, 'more line')));
+        for (let k = range[1] - 100; k < range[1]; k++) body.append(this.lineEl(side, k, cls));
+      };
       if (choice === 'base') add('b', c.base, 'src-b');
       else if (choice === 'local') add('l', c.local, 'src-l');
       else if (choice === 'remote') add('r', c.remote, 'src-r');
@@ -205,6 +250,7 @@ class MergeView {
     // picking the default of an automatic chunk again just clears the override
     const natural = c.kind === 'remote' ? 'remote' : c.kind === 'conflict' ? null : 'local';
     m.choices[i] = value === natural ? null : value;
+    this.tab.saved = false;
     const old = this.body.querySelector('[data-chunk="' + i + '"]');
     let no = 0;
     for (let k = 0; k <= i; k++) if (m.chunks[k].kind === 'conflict') no++;
@@ -231,14 +277,13 @@ class MergeView {
   resultText() {
     const m = this.m;
     const lines = DiffEngine.mergeResult(m.chunks, m.choices, m.B, m.L, m.R, { local: 'LOCAL', remote: 'REMOTE' });
-    const final = (m.local.text === '' ? m.remote.text : m.local.text).endsWith('\n');
-    return lines.length ? lines.join('\n') + (final ? '\n' : '') : '';
+    return linesToText(lines, mergeFinalNewline(m.base.text, m.local.text, m.remote.text));
   }
 
   toggleEdit() {
     const m = this.m;
     if (!m.editing) {
-      m.edited = this.resultText();
+      m.edited = m.editedFrom = this.resultText();
       m.editing = true;
       this.render();
       return;
@@ -254,6 +299,7 @@ class MergeView {
 
   async save() {
     const m = this.m;
+    if (m.failed) return;
     if (!m.editing && this.counts().open > 0) { toast('Resolve every conflict first, or use "Edit result".'); return; }
     const text = m.editing ? m.edited : this.resultText();
     const write = async () => {
@@ -282,7 +328,7 @@ class MergeView {
   }
 
   cancel() {
-    if (Host.native && App.info.transient) Host.post('exit:1');
-    else App.closeTab(this.tab);
+    const go = () => { if (Host.native && App.info.transient) Host.post('exit:1'); else App.closeTab(this.tab, true); };
+    if (mergeUnsaved(this.tab)) confirmDiscardMerge(go); else go();
   }
 }

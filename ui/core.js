@@ -12,7 +12,9 @@ function h(spec, attrs, ...kids) {
   if (attrs) {
     for (const k of Object.keys(attrs)) {
       const v = attrs[k];
-      if (v == null || v === false) continue;
+      if (v == null) continue;
+      // false means "leave it out" - except for an on/off property such as spellcheck, where false is the value
+      if (v === false && !(k in el && typeof el[k] === 'boolean')) continue;
       if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2), v);
       else if (k === 'dataset') Object.assign(el.dataset, v);
       else if (k === 'style') Object.assign(el.style, v);
@@ -104,7 +106,6 @@ function icon(name) {
 function debounce(fn, ms) {
   let t = 0;
   const d = (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
-  d.flush = (...a) => { clearTimeout(t); fn(...a); };
   d.cancel = () => clearTimeout(t);
   return d;
 }
@@ -124,11 +125,6 @@ function timeAgo(ts) {
 }
 function fmtDate(ts) {
   return new Date(ts).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
-}
-function fmtBytes(n) {
-  if (n < 1024) return n + ' B';
-  if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
-  return (n / 1048576).toFixed(1) + ' MB';
 }
 
 function toast(msg, o) {
@@ -244,8 +240,23 @@ function openMenu(anchor, items, o) {
 
 function openModal(title, body, foot) {
   Pop.close();
-  const close = () => { ov.remove(); document.removeEventListener('keydown', onKey, true); };
-  const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+  const before = document.activeElement;
+  const close = () => {
+    ov.remove();
+    document.removeEventListener('keydown', onKey, true);
+    if (before && before.isConnected && before.focus) before.focus({ preventScroll: true });
+  };
+  const onKey = (e) => {
+    if (e.key === 'Escape') { e.stopPropagation(); close(); }
+    // Tab stays inside the dialog
+    else if (e.key === 'Tab') {
+      const items = Array.from(ov.querySelectorAll('button, input, select, textarea, [tabindex]')).filter((x) => !x.disabled && x.tabIndex >= 0);
+      if (!items.length) return;
+      const first = items[0], last = items[items.length - 1];
+      if (!ov.contains(document.activeElement) || (e.shiftKey && document.activeElement === first)) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
+  };
   const ov = h('div.overlay', { onmousedown: (e) => { if (e.target === ov) close(); } },
     h('div.modal', null,
       h('div.modal-head', null, h('h3', null, title), h('button.btn.ghost.icon', { onclick: close, title: 'Close' }, icon('x'))),
@@ -253,6 +264,9 @@ function openModal(title, body, foot) {
       foot ? h('div.modal-foot', null, foot) : null));
   $('#layer').append(ov);
   document.addEventListener('keydown', onKey, true);
+  // The dialog takes the keyboard: Enter must not press whatever was focused underneath it again.
+  const main = ov.querySelector('.modal-foot .btn.primary') || ov.querySelector('.modal-foot .btn:not(.danger)') || ov.querySelector('.modal-head button');
+  if (main) main.focus({ preventScroll: true });
   return { close, el: ov };
 }
 
@@ -280,25 +294,31 @@ const DEFAULT_PREFS = {
 const Prefs = {
   data: Object.assign({}, DEFAULT_PREFS),
   listeners: [],
+  // Only values that are valid for their key; anything else stays at its default.
+  clean(raw) {
+    const out = Object.assign({}, DEFAULT_PREFS);
+    if (!raw || typeof raw !== 'object') return out;
+    const oneOf = { theme: ['system', 'light', 'dark'], palette: ['classic', 'accessible'], layout: ['split', 'unified'], precision: ['smart', 'word', 'char'] };
+    const range = { fontSize: [9, 24], tabSize: [1, 8], contextLines: [0, 20] };
+    for (const k of Object.keys(DEFAULT_PREFS)) {
+      const v = raw[k], d = DEFAULT_PREFS[k];
+      if (v == null || typeof v !== typeof d || Array.isArray(v) !== Array.isArray(d)) continue;
+      if (oneOf[k] && !oneOf[k].includes(v)) continue;
+      if (range[k]) { if (Number.isFinite(v)) out[k] = Math.min(range[k][1], Math.max(range[k][0], Math.round(v))); continue; }
+      out[k] = v;
+    }
+    out.recent = out.recent.filter((x) => typeof x === 'string').slice(0, 12);
+    return out;
+  },
   load() {
-    try {
-      const raw = JSON.parse(localStorage.getItem('differ.prefs') || '{}');
-      for (const k of Object.keys(DEFAULT_PREFS)) {
-        const v = raw[k], d = DEFAULT_PREFS[k];
-        if (v == null || typeof v !== typeof d || Array.isArray(v) !== Array.isArray(d)) continue;
-        if (typeof d === 'number' && !Number.isFinite(v)) continue;
-        this.data[k] = v;
-      }
-      if (Array.isArray(this.data.recent)) this.data.recent = this.data.recent.filter((x) => typeof x === 'string');
-      if (typeof this.data.fontSize === 'number') this.data.fontSize = Math.min(40, Math.max(6, this.data.fontSize));
-    } catch (e) { /* keep defaults */ }
+    try { this.data = this.clean(JSON.parse(localStorage.getItem('differ.prefs') || '{}')); } catch (e) { /* keep defaults */ }
     this.apply();
   },
   set(key, value) {
     if (this.data[key] === value) return;
     this.data[key] = value;
     try { localStorage.setItem('differ.prefs', JSON.stringify(this.data)); } catch (e) { /* storage full */ }
-    this.apply();
+    if (key !== 'recent' && key !== 'sidebarMin') this.apply();
     for (const fn of this.listeners) fn(key, value);
   },
   get dark() {
@@ -316,6 +336,19 @@ const Prefs = {
   },
 };
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { Prefs.apply(); for (const fn of Prefs.listeners) fn('theme', Prefs.data.theme); });
+// Every window writes the preferences as a whole. A window that hears of a
+// change made in another one takes it over - otherwise its next write would
+// put its own, older copy back.
+window.addEventListener('storage', (e) => {
+  if (e.key !== 'differ.prefs' || !e.newValue) return;
+  let next;
+  try { next = Prefs.clean(JSON.parse(e.newValue)); } catch (x) { return; }
+  const changed = Object.keys(next).filter((k) => JSON.stringify(next[k]) !== JSON.stringify(Prefs.data[k]));
+  if (!changed.length) return;
+  Prefs.data = next;
+  Prefs.apply();
+  for (const k of changed) for (const fn of Prefs.listeners) fn(k, next[k]);
+});
 
 // Font metrics of the monospace face, needed for virtual layout.
 const Metrics = {
@@ -349,6 +382,16 @@ const KV = {
         q.onerror = () => rej(q.error);
       });
     } catch (e) { return undefined; }
+  },
+  async keys() {
+    try {
+      const db = await this.open();
+      return await new Promise((res, rej) => {
+        const q = db.transaction('kv').objectStore('kv').getAllKeys();
+        q.onsuccess = () => res(q.result);
+        q.onerror = () => rej(q.error);
+      });
+    } catch (e) { return []; }
   },
   async set(key, val) {
     try {
@@ -432,6 +475,14 @@ const Files = {
     }
     const binary = text.slice(0, 20000).includes('\u0000');
     return { text, encoding, bom, binary };
+  },
+
+  // Whether `text` can be written in `encoding`. Only Windows-1252 can fail (encode() then writes UTF-8).
+  fits(text, encoding) {
+    if (encoding !== 'windows-1252') return true;
+    this.encode('', encoding);   // builds the table
+    for (let i = 0; i < text.length; i++) { const c = text.charCodeAt(i); if (c >= 128 && !this._cp1252.has(c)) return false; }
+    return true;
   },
 
   encode(text, encoding, bom) {

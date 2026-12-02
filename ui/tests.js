@@ -696,6 +696,300 @@
     }
 
     // ---------------------------------------------------------------- patch
+    section('properties: every algorithm, ignore option and precision, odd shapes included');
+    {
+      // What must hold for any result, whatever produced it. Returns '' or the first thing that is wrong.
+      const checkRows = (L, R, opts) => {
+        const res = D.diffLines(L, R, opts);
+        const prep = D.makePrep(opts);
+        let li = 0, ri = 0, rem = 0, add = 0;
+        for (let r = 0; r < res.rows; r++) {
+          const ty = res.type[r], i = res.li[r], j = res.ri[r];
+          if (i === -1 && j === -1) return 'a row without a line';
+          if (i !== -1 && i !== li++) return 'left lines out of order';
+          if (j !== -1 && j !== ri++) return 'right lines out of order';
+          if (ty === D.ROW_EQUAL && (i === -1 || j === -1 || prep.key(L[i]) !== prep.key(R[j]))) return 'an "equal" row whose lines differ';
+          if (ty === D.ROW_REMOVED && (i === -1 || j !== -1)) return 'a "removed" row with a right line';
+          if (ty === D.ROW_ADDED && (j === -1 || i !== -1)) return 'an "added" row with a left line';
+          if ((ty === D.ROW_CHANGED || ty === D.ROW_REPLACED) && (i === -1 || j === -1)) return 'a "changed" row with one side only';
+          const chg = ty !== D.ROW_EQUAL && ty !== D.ROW_IGNORED;
+          if (chg) { if (i !== -1) rem++; if (j !== -1) add++; }
+          // inline ranges come in pairs, ascending, inside the line
+          if (ty === D.ROW_CHANGED || (res.inl && chg)) {
+            const d = res.inl ? D.rowInline(res, r) : D.inlineDiff(L[i], R[j], opts.precision || 'smart', prep.any ? prep : null);
+            for (const [rg, len] of [[d.l, i === -1 ? 0 : L[i].length], [d.r, j === -1 ? 0 : R[j].length]]) {
+              if (rg.length % 2) return 'inline ranges not in pairs';
+              for (let k = 0; k < rg.length; k += 2) {
+                if (rg[k] < 0 || rg[k] > rg[k + 1] || rg[k + 1] > len || (k && rg[k] < rg[k - 1])) return 'inline range out of order or outside the line';
+              }
+            }
+          }
+        }
+        if (li !== L.length || ri !== R.length) return 'not every line is in a row';
+        if (rem !== res.removed || add !== res.added) return 'removed/added counts do not match the rows';
+        let covered = 0, differing = 0, prevEnd = 0;
+        for (let b = 0; b < res.blocks.length; b += 6) {
+          const [rs, re, l0, l1, r0, r1] = res.blocks.subarray(b, b + 6);
+          if (rs < prevEnd || re <= rs || re > res.rows) return 'blocks overlap or are empty';
+          prevEnd = re;
+          covered += re - rs;
+          let cl = 0, cr = 0;
+          for (let r = rs; r < re; r++) {
+            if (res.type[r] === D.ROW_EQUAL || res.type[r] === D.ROW_IGNORED) return 'a block holds an unchanged row';
+            if (res.li[r] !== -1) { if (res.li[r] !== l0 + cl) return 'block line range (left)'; cl++; }
+            if (res.ri[r] !== -1) { if (res.ri[r] !== r0 + cr) return 'block line range (right)'; cr++; }
+          }
+          if (cl !== l1 - l0 || cr !== r1 - r0) return 'block line counts';
+        }
+        for (let r = 0; r < res.rows; r++) if (res.type[r] !== D.ROW_EQUAL && res.type[r] !== D.ROW_IGNORED) differing++;
+        if (covered !== differing) return 'blocks do not cover exactly the changed rows';
+        // without ignore options, identical texts have no changes and different texts have some
+        if (!prep.any && !opts.ignoreBlankLines && (res.blocks.length === 0) !== same(L, R)) return 'changes reported for identical texts, or none for different ones';
+        return '';
+      };
+      const vocab = ['foo', 'Foo', '  foo', 'foo  bar', 'foo bar', 'say “hi”', 'say "hi"', 'x — y', 'x - y', '', '   ', '\t', 'n = 12', 'n = 345',
+        '}', '{', 'return x;', 'İstanbul', 'istanbul', '𝄞 clef', '𝄞 Clef', 'a'.repeat(300) + 'b', 'a'.repeat(300) + 'c', 'if (a) {', 'else'];
+      const pickLine = () => vocab[rint(vocab.length)];
+      const shapes = [
+        () => [[], []], () => [['a'], []], () => [[], ['a']], () => [[''], ['']], () => [['', ''], ['']], () => [[''], ['x']],
+        () => [['x', 'x', 'x'], ['x', 'x']], () => [['x'], ['x', 'x', 'x', 'x']], () => [['a', 'b', 'c'], ['c', 'b', 'a']],
+        () => { const n = rint(30); return [Array.from({ length: n }, pickLine), Array.from({ length: rint(30) }, pickLine)]; },
+        () => {
+          const L = Array.from({ length: 5 + rint(60) }, pickLine), R = [];
+          for (const x of L) { const r = rnd(); if (r < 0.1) continue; if (r < 0.2) R.push(pickLine()); R.push(r > 0.85 ? x + ' ' + rint(9) : x); }
+          return [L, R];
+        },
+        () => { const L = Array.from({ length: 5 + rint(40) }, pickLine); return [L, L.slice()]; },
+        () => { const L = Array.from({ length: 10 + rint(30) }, (_, i) => 'unique left ' + i), R = Array.from({ length: 10 + rint(30) }, (_, i) => 'unique right ' + i); return [L, R]; },
+        () => { const L = Array.from({ length: 12 }, pickLine); return [L, L.map((x) => (rnd() < 0.5 ? '    ' + x.toUpperCase() : x))]; },
+      ];
+      const optSets = [{}, { ignoreWhitespace: true }, { ignoreCase: true }, { ignoreBlankLines: true }, { ignoreQuotes: true, ignoreDashes: true },
+        { ignoreRules: ['/\\d+/', 'foo'] }, { ignoreWhitespace: true, ignoreCase: true, ignoreBlankLines: true, ignoreQuotes: true, ignoreDashes: true, ignoreRules: ['/x*/', '/[/'] }];
+      const wrong = [];
+      let runs = 0;
+      for (const algorithm of ['smart', 'patience', 'histogram', 'myers', 'minimal', 'lcs']) {
+        for (let o = 0; o < optSets.length; o++) {
+          for (let t = 0; t < 36; t++) {
+            const [L, R] = shapes[t % shapes.length]();
+            const opts = Object.assign({ algorithm, precision: ['smart', 'word', 'char'][t % 3] }, optSets[o]);
+            runs++;
+            let why;
+            try { why = checkRows(L, R, opts); } catch (e) { why = 'threw: ' + e.message; }
+            if (why && wrong.length < 6) wrong.push(algorithm + ', options ' + o + ', shape ' + (t % shapes.length) + ': ' + why);
+            else if (why) wrong.push('');
+          }
+        }
+      }
+      ok(wrong.length === 0, 'row model, counts, blocks and inline ranges are consistent (' + runs + ' comparisons)', wrong.length + ' wrong: ' + wrong.filter(Boolean).join(' || '));
+    }
+    {
+      // three-way merge: taking one version everywhere gives back that version
+      const mutate = (X, rate) => { const o = []; for (const s of X) { const r = rnd(); if (r < rate) continue; if (r < rate * 2) o.push('ins' + rint(50)); o.push(r > 1 - rate ? s + '*' : s); } return o; };
+      let badL = 0, badR = 0, badB = 0, badBoth = 0, badCover = 0;
+      for (let t = 0; t < 500; t++) {
+        const B = t % 25 === 0 ? [] : Array.from({ length: rint(50) }, () => ['x', 'y', '', '}', 'line' + rint(20)][rint(5)]);
+        const L = t % 31 === 0 ? [] : mutate(B, 0.12), R = t % 37 === 0 ? [] : mutate(B, 0.12);
+        const c = D.merge3(B, L, R);
+        const all = (v) => c.map((x) => (x.kind === 'same' ? null : v));
+        if (!same(D.mergeResult(c, all('local'), B, L, R), L)) badL++;
+        if (!same(D.mergeResult(c, all('remote'), B, L, R), R)) badR++;
+        if (!same(D.mergeResult(c, all('base'), B, L, R), B)) badB++;
+        // chunks are contiguous on all three sides
+        let b = 0, l = 0, r = 0;
+        for (const x of c) { if (x.base[0] !== b || x.local[0] !== l || x.remote[0] !== r) badCover++; b = x.base[1]; l = x.local[1]; r = x.remote[1]; }
+        if (b !== B.length || l !== L.length || r !== R.length) badCover++;
+        // a chunk marked "both" or "same" really is the same text on both sides; "local"/"remote" leave the other side as in the base
+        for (const x of c) {
+          const ls = L.slice(x.local[0], x.local[1]), rs = R.slice(x.remote[0], x.remote[1]), bs = B.slice(x.base[0], x.base[1]);
+          if ((x.kind === 'same' || x.kind === 'both') && !same(ls, rs)) badBoth++;
+          if (x.kind === 'same' && !same(ls, bs)) badBoth++;
+          if (x.kind === 'local' && !same(rs, bs)) badBoth++;
+          if (x.kind === 'remote' && !same(ls, bs)) badBoth++;
+        }
+      }
+      ok(badL === 0 && badR === 0 && badB === 0, 'merge: all-local, all-remote and all-base give back local, remote and base', badL + ' / ' + badR + ' / ' + badB);
+      ok(badCover === 0 && badBoth === 0, 'merge: chunks are contiguous and their kinds are true', badCover + ' / ' + badBoth);
+    }
+    {
+      // transforms: doing one twice changes nothing more; line-based ones keep the line end style and the final newline
+      const texts = ['b\na\n\nc\nb\n', 'B\r\n a \r\n\r\nc\r\n', 'x', '', '\n', 'a\n\n\n', '  z  \n y\n', 'é\nÉ\ne\n'];
+      const notes = [];
+      for (const key of ['lowercase', 'sortLines', 'trim', 'removeBlankLines', 'dedupeLines']) {
+        const fn = D.transforms[key];
+        if (!fn) { notes.push(key + ' missing'); continue; }
+        for (const t of texts) {
+          const once = fn(t);
+          if (fn(once) !== once) notes.push(key + ' not idempotent on ' + JSON.stringify(t));
+          if (t.includes('\r\n') && once.includes('\n') && !once.includes('\r\n')) notes.push(key + ' lost CRLF on ' + JSON.stringify(t));
+          if (once !== '' && t.endsWith('\n') !== once.endsWith('\n')) notes.push(key + ' changed the final newline of ' + JSON.stringify(t));
+        }
+      }
+      ok(notes.length === 0, 'transforms are idempotent and keep line ends', notes.slice(0, 4).join(' || '));
+      const sorted = D.splitLines(D.transforms.sortLines('pear\napple\nfig\napple\n')).lines;
+      ok(same(sorted, ['apple', 'apple', 'fig', 'pear']), 'sort keeps every line', sorted.join(','));
+      ok(D.transforms.dedupeLines('a\nb\na\nc\nb\n') === 'a\nb\nc\n', 'remove duplicates keeps the first of each, in order');
+    }
+
+    section('large changed regions (the banded alignment)');
+    {
+      // Names made of letters only, all different: no looser line key can tell these lines apart any better.
+      const name = (i) => { let s = ''; for (let v = i + 26 * 27; v > 0; v = Math.floor(v / 26)) s += String.fromCharCode(97 + (v % 26)); return s; };
+      const pairsOf = (res) => { const m = new Map(); for (let r = 0; r < res.rows; r++) if (res.type[r] === D.ROW_CHANGED) m.set(res.li[r], res.ri[r]); return m; };
+
+      // 1. Twelve sections of 200 rewritten lines, a blank line between them: one region of 2412 x 2412
+      //    lines, too large for the full table. Every line must still face its own counterpart.
+      {
+        const L = [], R = [];
+        for (let sct = 0; sct < 12; sct++) {
+          for (let k = 0; k < 200; k++) { const nm = name(sct * 200 + k); L.push('set ' + nm + ' = alpha(' + nm + ');'); R.push('set ' + nm + ' = gamma(' + nm + ', ' + nm + ');'); }
+          L.push(''); R.push('');
+        }
+        const res = D.diffLines(L, R, {});
+        const p = pairsOf(res);
+        let right = 0;
+        for (let i = 0; i < L.length; i++) if (L[i] !== '' && p.get(i) === i) right++;
+        ok(D.stats.bandCells > 0, 'this case goes through the banded alignment', JSON.stringify(D.stats));
+        ok(right === 2400, 'rewritten sections: every line faces its counterpart', right + ' of 2400');
+      }
+      // 2. The same with five lines inserted in the middle of a section: the lines after them still pair up.
+      {
+        const L = [], R = [];
+        for (let sct = 0; sct < 12; sct++) {
+          for (let k = 0; k < 200; k++) {
+            const nm = name(sct * 200 + k);
+            L.push('set ' + nm + ' = alpha(' + nm + ');');
+            if (sct === 5 && k === 150) for (let q = 0; q < 5; q++) R.push('brand new line ' + name(90000 + q));
+            R.push('set ' + nm + ' = gamma(' + nm + ', ' + nm + ');');
+          }
+          L.push(''); R.push('');
+        }
+        const p = pairsOf(D.diffLines(L, R, {}));
+        let right = 0;
+        for (let i = 0; i < L.length; i++) if (L[i] !== '' && R[p.get(i)] === L[i].replace('alpha(', 'gamma(').replace(');', ', ' + L[i].slice(4, L[i].indexOf(' =')) + ');')) right++;
+        ok(right === 2400, 'an insertion inside a large region does not derail the lines after it', right + ' of 2400');
+      }
+      // 3. Very lopsided: 80 lines against 16,000, each of the 80 edited and far apart on the right.
+      {
+        const few = Array.from({ length: 80 }, (_, i) => 'the quick ' + name(i) + ' jumps over ' + name(i + 500));
+        const many = Array.from({ length: 16000 }, (_, i) => 'filler ' + name(2000 + i) + ' ' + name(40000 + i));
+        for (let i = 0; i < 80; i++) many[200 * i + 100] = few[i] + ' edited';
+        const res = D.diffLines(few, many, {});
+        const p = pairsOf(res);
+        let right = 0;
+        for (let i = 0; i < 80; i++) if (p.get(i) === 200 * i + 100) right++;
+        ok(D.stats.bandCells > 0, 'lopsided block: goes through the banded alignment', JSON.stringify(D.stats));
+        ok(right === 80, 'lopsided block: each line finds its edited copy', right + ' of 80');
+      }
+      // 4. A classic algorithm: 1500 lines re-indented below 150 new ones. The pairing may use looser
+      //    keys to line them up, but must not turn any of it into a match the algorithm did not make.
+      for (const algorithm of ['myers', 'patience', 'histogram']) {
+        const L = Array.from({ length: 1500 }, (_, i) => 'value ' + name(i) + ' = ' + name(i + 7000) + ';');
+        const R = Array.from({ length: 150 }, (_, i) => 'new ' + name(50000 + i)).concat(L.map((x) => '    ' + x));
+        const res = D.diffLines(L, R, { algorithm });
+        const p = pairsOf(res);
+        let right = 0, equal = 0;
+        for (let i = 0; i < 1500; i++) if (p.get(i) === 150 + i) right++;
+        for (let r = 0; r < res.rows; r++) if (res.type[r] === D.ROW_EQUAL) equal++;
+        ok(right === 1500 && equal === 0, algorithm + ': a large re-indented block lines up, without gaining matches', right + ' of 1500 paired, ' + equal + ' equal rows');
+      }
+    }
+
+    section('ignore rules, inline ranges, Format JSON');
+    {
+      // The line key is the comparison text minus what the mask covers: what makes two lines equal
+      // and what the inline diff skips are one and the same thing.
+      const lines = ['say “hi” — ok', 'abc', 'ABC abc', 'a1b22c333', '  x  =  1  ', 'İstanbul İ', 'ǅ and ß', 'foo(bar)', '', '"q" \'r\'', 'aXbXc', 'x—y–z'];
+      const optSets = [
+        { ignoreRules: ['b', 'ac'] }, { ignoreRules: ['/\\d+/', 'x'], ignoreCase: true }, { ignoreWhitespace: true, ignoreRules: ['/\\s*=\\s*/'] },
+        { ignoreQuotes: true, ignoreDashes: true, ignoreRules: ['/"[^"]*"/', '-'] }, { ignoreCase: true }, { ignoreCase: true, ignoreWhitespace: true, ignoreRules: ['/a|c/', '/b+/'] },
+      ];
+      const notes = [];
+      for (const o of optSets) {
+        const prep = D.makePrep(o);
+        for (const s of lines) {
+          const { cmp, mask } = prep.inline(s);
+          let k = '';
+          for (let i = 0; i < cmp.length; i++) if (!mask || !mask[i]) k += cmp[i];
+          if (o.ignoreWhitespace) k = k.replace(/\s+/g, '');
+          if (cmp.length !== s.length) notes.push('length changed for ' + JSON.stringify(s));
+          if (k !== prep.key(s)) notes.push(JSON.stringify(o) + ' on ' + JSON.stringify(s) + ': key ' + JSON.stringify(prep.key(s)) + ', inline ' + JSON.stringify(k));
+        }
+      }
+      ok(notes.length === 0, 'line key and inline comparison text agree for every option', notes.slice(0, 3).join(' || '));
+      const cs = D.makePrep({ ignoreCase: true });
+      const d = D.inlineDiff('İ ABC q', 'İ abc r', 'smart', cs);
+      ok(same(Array.from(d.l), [6, 7]) && same(Array.from(d.r), [6, 7]), 'ignore case still works on a line with a letter whose lower case is longer', Array.from(d.l) + ' / ' + Array.from(d.r));
+    }
+    {
+      // Inline ranges: ascending, not empty, inside the line, never through the middle of a surrogate pair;
+      // and Smart never marks more than Word does (it only narrows a changed word down).
+      const parts = ['foo', 'bar', 'Baz', ' ', '  ', '(', ')', '=', '42', '𝄞', '😀', 'é', 'x_y', '.', ';', 'value', 'values', 'valve'];
+      const mk = () => { let s = ''; for (let k = 0, c = 1 + rint(14); k < c; k++) s += parts[rint(parts.length)]; return s; };
+      const marked = (rg) => { let t = 0; for (let k = 0; k < rg.length; k += 2) t += rg[k + 1] - rg[k]; return t; };
+      const notes = [];
+      for (let t = 0; t < 1500; t++) {
+        const a = mk(), b = rnd() < 0.3 ? mk() : a.replace(parts[rint(parts.length)], parts[rint(parts.length)]);
+        const byMode = {};
+        for (const mode of ['smart', 'word', 'char']) {
+          const d = byMode[mode] = D.inlineDiff(a, b, mode, null);
+          for (const [rg, s] of [[d.l, a], [d.r, b]]) {
+            for (let k = 0; k < rg.length; k += 2) {
+              if (rg[k] >= rg[k + 1] || rg[k + 1] > s.length || (k && rg[k] < rg[k - 1])) notes.push(mode + ': bad range in ' + JSON.stringify([a, b]));
+              for (const p of [rg[k], rg[k + 1]]) if (p > 0 && p < s.length && (s.charCodeAt(p) & 0xFC00) === 0xDC00 && (s.charCodeAt(p - 1) & 0xFC00) === 0xD800) notes.push(mode + ': range splits a character in ' + JSON.stringify([a, b]));
+            }
+          }
+          // taking the marked parts out of both lines leaves the same text
+          const strip = (s, rg) => { let o = '', p = 0; for (let k = 0; k < rg.length; k += 2) { o += s.slice(p, rg[k]); p = rg[k + 1]; } return o + s.slice(p); };
+          if (strip(a, d.l) !== strip(b, d.r)) notes.push(mode + ': unmarked parts differ in ' + JSON.stringify([a, b]));
+        }
+        // Smart narrows changed words down and swallows equal bits of up to 4 characters between changes: it can
+        // exceed Word by that much per change and no more (it once marked the whole rest of a line)
+        const slack = 4 * (byMode.word.l.length + byMode.word.r.length) / 2;
+        if (marked(byMode.smart.l) > marked(byMode.word.l) + slack || marked(byMode.smart.r) > marked(byMode.word.r) + slack) notes.push('smart marks far more than word in ' + JSON.stringify([a, b]));
+      }
+      ok(notes.length === 0, 'inline ranges are well formed in every precision, and Smart stays close to Word', notes.length + ': ' + notes.slice(0, 3).join(' || '));
+      // two long lines with nothing in common: both marked as a whole, quickly
+      const junk = (seedChar) => { let s = ''; for (let k = 0; k < 9000; k++) s += String.fromCharCode(seedChar + ((k * 7919 + (k >> 3)) % 23)); return s; };
+      const t0 = performance.now();
+      const big = D.inlineDiff(junk(65), junk(97), 'char', null);
+      const ms = Math.round(performance.now() - t0);
+      ok(same(Array.from(big.l), [0, 9000]) && same(Array.from(big.r), [0, 9000]) && ms < 400, 'two long unrelated lines are marked whole without a long wait', ms + ' ms, ' + big.l.length / 2 + ' ranges');
+      log.push('inline diff of two unrelated 9k-char lines (gives up): ' + ms + ' ms');
+    }
+    {
+      const F = D.transforms.formatJson;
+      ok(F('{"id":12345678901234567890,"x":1.0,"y":1e3,"z":-0.50,"big":0.1234567890123456789}') === '{\n  "big": 0.1234567890123456789,\n  "id": 12345678901234567890,\n  "x": 1.0,\n  "y": 1e3,\n  "z": -0.50\n}\n',
+        'Format JSON keeps every digit of a number');
+      ok(F(' [ ] ') === '[]\n' && F('{}') === '{}\n' && F('"a\\u0041\\n"') === '"aA\\n"\n' && F('null') === 'null\n' && F('[true,false,null,[],{}]') === '[\n  true,\n  false,\n  null,\n  [],\n  {}\n]\n', 'Format JSON: empty containers, scalars, string escapes');
+      ok(F('{"a":1,"a":2,"10":0,"9":0}') === '{\n  "10": 0,\n  "9": 0,\n  "a": 2\n}\n', 'Format JSON: a repeated key keeps its last value; keys sort as text');
+      const bad = ['', '{', '{"a":1,}', '[1,]', '{a:1}', "{'a':1}", '01', '1.', '+1', '.5', 'nul', '[1 2]', '{"a" 1}', '"\t"', '"\\x"', '1 2', 'NaN', '{"a":1}}'];
+      const accepted = bad.filter((t) => { try { F(t); return true; } catch (e) { return false; } });
+      ok(accepted.length === 0, 'Format JSON refuses what is not JSON', 'accepted: ' + accepted.map((x) => JSON.stringify(x)).join(' '));
+      // for anything JSON.parse can take without loss, the result means the same as before
+      let diff = 0;
+      for (let t = 0; t < 300; t++) {
+        const gen = (depth) => {
+          const r = rint(depth > 3 ? 4 : 7);
+          if (r === 0) return rint(1000) - 500;
+          if (r === 1) return ['a', 'b\n', 'é"\\', '', '𝄞'][rint(5)];
+          if (r === 2) return [true, false, null][rint(3)];
+          if (r === 3) return rint(100) / 4;
+          if (r === 4) return Array.from({ length: rint(4) }, () => gen(depth + 1));
+          const o = {};
+          for (let k = 0, c = rint(4); k < c; k++) o[['k', 'key two', 'z', '__proto__x', 'é'][rint(5)] + rint(3)] = gen(depth + 1);
+          return o;
+        };
+        const v = gen(0), text = JSON.stringify(v, null, t % 3);
+        if (JSON.stringify(JSON.parse(F(text))) !== JSON.stringify(JSON.parse(text)) && JSON.stringify(Object.keys(JSON.parse(F(text)))) !== undefined) {
+          // key order differs by design: compare with keys sorted on both sides
+          const norm = (x) => (Array.isArray(x) ? x.map(norm) : x && typeof x === 'object' ? Object.keys(x).sort().map((k) => [k, norm(x[k])]) : x);
+          if (JSON.stringify(norm(JSON.parse(F(text)))) !== JSON.stringify(norm(v))) diff++;
+        }
+        if (F(F(text)) !== F(text)) diff++;
+      }
+      ok(diff === 0, 'Format JSON: random documents keep their meaning, and formatting twice changes nothing', diff + ' differ');
+    }
+
     section('found by review');
     {
       // a changed part of a word must not take the unchanged rest of the line with it
@@ -708,16 +1002,6 @@
       const curly = 'say “hello” now', other = 'say “bye” now';
       const inl = prep.inline(curly);
       ok(prep.key(curly) === prep.key(other) && inl.mask && inl.mask[4] === 1 && inl.mask[10] === 1 && inl.mask[0] === 0, 'ignore rule after quote normalisation masks the same text it removes from the key');
-      // a very lopsided block (few lines against very many) still pairs lines in order
-      const few = Array.from({ length: 60 }, (_, i) => 'alpha' + String.fromCharCode(97 + (i % 26)) + 'q'.repeat(i % 7));
-      const many = Array.from({ length: 16000 }, (_, i) => 'omega' + String.fromCharCode(97 + (i % 26)) + 'z'.repeat(i % 11) + i.toString(36).replace(/\d/g, 'k'));
-      const res = D.diffLines(few, many, {});
-      let lastL = -1, lastR = -1, ordered = true, nl = 0, nr = 0;
-      for (let r = 0; r < res.rows; r++) {
-        if (res.li[r] !== -1) { if (res.li[r] !== lastL + 1) ordered = false; lastL = res.li[r]; nl++; }
-        if (res.ri[r] !== -1) { if (res.ri[r] !== lastR + 1) ordered = false; lastR = res.ri[r]; nr++; }
-      }
-      ok(ordered && nl === few.length && nr === many.length, 'lopsided block: every line appears once, in order', nl + ' / ' + nr);
     }
 
     section('unifiedPatch round trip');

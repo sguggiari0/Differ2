@@ -638,6 +638,38 @@ const DiffEngine = (() => {
     const q = !!opts.ignoreQuotes, dsh = !!opts.ignoreDashes;
     const rules = compileRules(opts.ignoreRules, cs);
     const any = ws || cs || q || dsh || rules.length > 0;
+    // What the rules take out of a line: [start, end, start, end, ...] in order,
+    // overlaps merged; null when nothing matches. Every rule looks at the line
+    // as it is, not at what the rules before it left over.
+    const ruleRanges = (s) => {
+      let found = null;
+      for (let i = 0; i < rules.length; i++) {
+        const r = rules[i];
+        r.lastIndex = 0;
+        let mt;
+        while ((mt = r.exec(s)) !== null) {
+          if (mt[0].length === 0) { r.lastIndex++; continue; }
+          (found || (found = [])).push([mt.index, mt.index + mt[0].length]);
+        }
+      }
+      if (!found) return null;
+      found.sort((x, y) => x[0] - y[0]);
+      const out = [];
+      for (const [from, to] of found) {
+        if (out.length && from <= out[out.length - 1]) { if (to > out[out.length - 1]) out[out.length - 1] = to; }
+        else out.push(from, to);
+      }
+      return out;
+    };
+    // Lower case without changing the length of the text (positions must stay
+    // valid): the few letters whose lower case is longer are left as they are.
+    const lowerSameLength = (s) => {
+      const l = s.toLowerCase();
+      if (l.length === s.length) return l;
+      let o = '';
+      for (let i = 0; i < s.length; i++) { const c = s[i].toLowerCase(); o += c.length === 1 ? c : s[i]; }
+      return o;
+    };
     return {
       any,
       // Comparison key of a whole line.
@@ -646,8 +678,15 @@ const DiffEngine = (() => {
         let s = line;
         if (q) s = s.replace(QUOTE_RE, '"');
         if (dsh) s = s.replace(DASH_RE, '-');
-        for (let i = 0; i < rules.length; i++) s = s.replace(rules[i], '');
-        if (cs) s = s.toLowerCase();
+        if (rules.length) {
+          const cutOut = ruleRanges(s);
+          if (cutOut) {
+            let o = '', p = 0;
+            for (let i = 0; i < cutOut.length; i += 2) { o += s.slice(p, cutOut[i]); p = cutOut[i + 1]; }
+            s = o + s.slice(p);
+          }
+        }
+        if (cs) s = lowerSameLength(s);
         if (ws) s = s.replace(/\s+/g, '');
         return s;
       },
@@ -657,20 +696,12 @@ const DiffEngine = (() => {
         let s = line;
         if (q) s = s.replace(QUOTE_RE, '"');
         if (dsh) s = s.replace(DASH_RE, '-');
-        const ruleText = s;   // what key() runs the rules on: quotes and dashes normalised, case as written
-        if (cs) { const l = s.toLowerCase(); if (l.length === s.length) s = l; }
+        const cutOut = rules.length ? ruleRanges(s) : null;   // on the text key() runs the rules on: quotes and dashes normalised, case as written
+        if (cs) s = lowerSameLength(s);
         let mask = null;
         if (ws || rules.length) {
           mask = new Uint8Array(s.length);
-          for (let i = 0; i < rules.length; i++) {
-            const r = rules[i];
-            r.lastIndex = 0;
-            let mt;
-            while ((mt = r.exec(ruleText)) !== null) {
-              if (mt[0].length === 0) { r.lastIndex++; continue; }
-              mask.fill(1, mt.index, mt.index + mt[0].length);
-            }
-          }
+          if (cutOut) for (let i = 0; i < cutOut.length; i += 2) mask.fill(1, cutOut[i], cutOut[i + 1]);
           if (ws) for (let i = 0; i < s.length; i++) if (isSpaceCode(s.charCodeAt(i))) mask[i] = 1;
         }
         return { cmp: s, mask };
@@ -881,14 +912,23 @@ const DiffEngine = (() => {
     const commit = (res, i0, j0) => {
       for (let x = 0; x < res.p.length; x++) if (res.p[x] !== -1) { pairOf[i0 + x] = j0 + res.p[x]; kindOf[i0 + x] = res.kd[x]; }
     };
+    // A run of lines the (possibly relaxed) line diff matched. Inside a relaxed
+    // re-diff a classic algorithm gains no matches: there, lines that are
+    // equal in full - which the algorithm itself left unmatched - stay apart.
+    let relaxing = 0;
     const commitRun = (i0, i1, j0) => {
-      for (let i = i0; i < i1; i++) { const j = j0 + i - i0; pairOf[i] = j; kindOf[i] = a[i] === b[j] ? 1 : 2; }
+      for (let i = i0; i < i1; i++) {
+        const j = j0 + i - i0;
+        if (a[i] !== b[j]) { pairOf[i] = j; kindOf[i] = 2; }
+        else if (!(strict && relaxing)) { pairOf[i] = j; kindOf[i] = 1; }
+      }
     };
     const canAlign = (nr, na) => nr * na <= DP_LIMIT && budget > 0;
 
     // The same alignment for ranges too large for the full table: only pairings
     // whose right line lies within BAND lines of a guide path are considered. yMin[x]..yMax[x] is the
-    // span of right lines the guide passes through after x left lines.
+    // span of right lines the guide passes through after x left lines. It must be a staircase
+    // without gaps - yMin[x] no higher than yMax[x - 1] - or the bands of two rows would not touch.
     // Returns null when even the band is too large.
     const alignBand = (i0, i1, j0, j1, yMin, yMax) => {
       const nr = i1 - i0, na = j1 - j0;
@@ -928,12 +968,15 @@ const DiffEngine = (() => {
         const base = off[x] - lo[x], pbase = off[x - 1] - lo[x - 1];
         const plo = lo[x - 1], phi = hi[x - 1];
         for (let y = lo[x]; y <= hi[x]; y++) {
-          let best = y <= phi && y >= plo ? tab[pbase + y] : NONE, move = 1;
+          // Right of the previous row's band its value is the one at the band's
+          // end (the right lines in between are skipped, which costs nothing),
+          // so a line can pair anywhere in its own span, however long that is.
+          let best = y < plo ? NONE : tab[pbase + (y <= phi ? y : phi)], move = 1;
           if (y > lo[x] && tab[base + y - 1] > best) { best = tab[base + y - 1]; move = 2; }
-          if (y > 0 && y - 1 >= plo && y - 1 <= phi) {
+          if (y > 0 && y - 1 >= plo) {
             const s = pairScore(i0 + x - 1, j0 + y - 1);
             if (kind) {
-              const d = tab[pbase + y - 1] + s;
+              const d = tab[pbase + (y - 1 <= phi ? y - 1 : phi)] + s;
               if (d >= best) { best = d; move = 2 + kind; }
             }
           }
@@ -958,12 +1001,12 @@ const DiffEngine = (() => {
       const nr = i1 - i0, na = j1 - j0;
       if (nr === 0 || na === 0) return;
       if (canAlign(nr, na)) { commit(align(i0, i1, j0, j1), i0, j0); return; }
-      // (not for the classic algorithms: looser keys would find matches they did not make)
-      if (!strict) for (let lv = level; lv <= MAX_LEVEL; lv++) if (relax(i0, i1, j0, j1, lv)) return;
+      for (let lv = level; lv <= MAX_LEVEL; lv++) if (relax(i0, i1, j0, j1, lv)) return;
       // nothing left to anchor on: align by similarity near the diagonal
-      const diag = new Int32Array(nr + 1);
+      const diag = new Int32Array(nr + 1), from = new Int32Array(nr + 1);
       for (let x = 0; x <= nr; x++) diag[x] = Math.round((x * na) / nr);
-      const res = alignBand(i0, i1, j0, j1, diag, diag);
+      for (let x = 1; x <= nr; x++) from[x] = diag[x - 1];   // (many more right lines than left ones: a step can be longer than a band is wide)
+      const res = alignBand(i0, i1, j0, j1, from, diag);
       if (res) { commit(res, i0, j0); return; }
       for (let x = 0, c = Math.min(nr, na); x < c; x++) {
         pairScore(i0 + x, j0 + x);
@@ -1004,18 +1047,22 @@ const DiffEngine = (() => {
         for (let lv = nextLevel; lv <= MAX_LEVEL; lv++) if (relax(i0, i1, j0, j1, lv)) return;
         // Too large for the full table and no looser key left: align by
         // similarity in a band around the alignment we already have.
+        // The guide follows a run line by line and crosses a hunk along its own
+        // diagonal; each row's span starts where the row before ended.
         const yMin = new Int32Array(nr + 1), yMax = new Int32Array(nr + 1);
         let x = 0, y = 0;
+        const step = (to) => { x++; yMin[x] = yMax[x - 1]; yMax[x] = y = to; };
         for (let t = s; t <= e; t++) {
           const dl = segs[t * 5 + 2] - segs[t * 5 + 1], dr = segs[t * 5 + 4] - segs[t * 5 + 3];
           if (segs[t * 5] !== 1) {
-            for (let q = 0; q < dl; q++) { x++; y++; yMin[x] = yMax[x] = y; }
+            for (let q = 0; q < dl; q++) step(y + 1);
           } else {
-            for (let q = 0; q < dl; q++) { x++; yMin[x] = yMax[x] = y; }
-            y += dr;
-            yMax[x] = y;
+            const y0 = y;
+            for (let q = 1; q <= dl; q++) step(y0 + Math.round((q * dr) / dl));
+            y = y0 + dr;   // (lines only added: the row that follows spans them)
           }
         }
+        yMax[nr] = na;
         const res = alignBand(i0, i1, j0, j1, yMin, yMax);
         if (res) { commit(res, i0, j0); return; }
       }
@@ -1102,8 +1149,10 @@ const DiffEngine = (() => {
       compact(fb, fcb, na, fca, nr, R.slice(j0, j1));
       const saved = cur;
       cur = { A: fa, B: fb, io: i0, jo: j0 };
+      relaxing++;
       process(segment(fca, fcb, nr, na, i0, j0),
         (i) => (infoOf(i) >= 3 ? 2 / (cA[fa[i - i0]] + cB[fa[i - i0]]) : 0), level + 1);
+      relaxing--;
       cur = saved;
       return true;
     };
@@ -1622,7 +1671,7 @@ const DiffEngine = (() => {
         exact = false;
         const sa = a.subarray(pre, iEnd), sb = b.subarray(pre, jEnd);
         const ca = new Uint8Array(sa.length), cb = new Uint8Array(sb.length);
-        diffIds(sa, sb, ca, cb, idCount, false);   // anchors only: no need to pay for a minimal line diff here
+        diffHistogram(sa, sb, ca, cb, idCount);   // cheap, and keeps a blank line or a brace as an anchor inside rewritten stretches
         compact(sa, ca, sa.length, cb, sb.length, L.slice(pre, iEnd));
         compact(sb, cb, sb.length, ca, sa.length, R.slice(pre, jEnd));
         const segs = segment(ca, cb, sa.length, sb.length, pre, pre);
@@ -1709,6 +1758,7 @@ const DiffEngine = (() => {
 
   const WORD_RE = /[\p{L}\p{N}_]+|\s+|[^\p{L}\p{N}_\s]/gu;
   const INLINE_MAX_CHARS = 20000;
+  const INLINE_BUDGET = 4000000;   // work units for one pair of lines (a few milliseconds)
 
   function tokenize(cmp, mask, mode, starts, ends) {
     const n = cmp.length;
@@ -1772,7 +1822,11 @@ const DiffEngine = (() => {
       ib[j] = id;
     }
     const ca = new Uint8Array(n), cb = new Uint8Array(m);
-    diffInts(ia, n, ib, m, ca, cb);
+    // Two long lines with little in common (minified code, say) would take a
+    // long time for a result nobody can read: past the budget both are marked as a whole.
+    if (!diffInts(ia, n, ib, m, ca, cb, false, { left: INLINE_BUDGET })) {
+      return { l: aLine.length ? Int32Array.of(0, aLine.length) : EMPTY, r: bLine.length ? Int32Array.of(0, bLine.length) : EMPTY };
+    }
 
     // Edit script as chunks: [kind, aStart, aEnd, bStart, bEnd] in characters;
     // kind 0 = equal, 1 = changed. Positions of empty sides are still valid.
@@ -1955,10 +2009,24 @@ const DiffEngine = (() => {
   // with kind 'same' (untouched), 'local' / 'remote' (changed on one side only),
   // 'both' (the same change on both sides) or 'conflict' (changed differently).
   function merge3(B, L, R) {
+    // map[i]: the line of X that is base line i, as git's histogram diff matches them (-1: changed or gone)
     const mapTo = (X) => {
-      const res = diffLines(B, X, { algorithm: 'histogram' });
-      const map = new Int32Array(B.length).fill(-1);
-      for (let r = 0; r < res.rows; r++) if (res.type[r] === ROW_EQUAL) map[res.li[r]] = res.ri[r];
+      const ids = new Map();
+      const intern = (s) => { let id = ids.get(s); if (id === undefined) { id = ids.size; ids.set(s, id); } return id; };
+      const a = new Int32Array(B.length), b = new Int32Array(X.length);
+      for (let i = 0; i < a.length; i++) a[i] = intern(B[i]);
+      for (let j = 0; j < b.length; j++) b[j] = intern(X[j]);
+      const ca = new Uint8Array(a.length), cb = new Uint8Array(b.length);
+      diffHistogram(a, b, ca, cb, ids.size);
+      const scratch = makeScratch(ids.size);
+      compact(a, ca, a.length, cb, b.length, B, { b, idCount: ids.size, scratch });
+      compact(b, cb, b.length, ca, a.length, X, { b: a, idCount: ids.size, scratch });
+      const map = new Int32Array(a.length).fill(-1);
+      for (let i = 0, j = 0; i < a.length; i++) {
+        if (ca[i]) continue;
+        while (cb[j]) j++;
+        map[i] = j++;
+      }
       return map;
     };
     const mL = mapTo(L), mR = mapTo(R);
@@ -2038,15 +2106,74 @@ const DiffEngine = (() => {
 
   // -------------------------------------------------------------- transforms
 
-  function sortKeysDeep(v) {
-    if (Array.isArray(v)) return v.map(sortKeysDeep);
-    if (v && typeof v === 'object') {
-      const o = {};
-      // defineProperty: a key named "__proto__" must stay a key
-      for (const k of Object.keys(v).sort()) Object.defineProperty(o, k, { value: sortKeysDeep(v[k]), enumerable: true, writable: true, configurable: true });
-      return o;
-    }
-    return v;
+  // Pretty-prints JSON with the keys of every object sorted. The text is
+  // formatted as it stands rather than parsed into values and written out
+  // again: a number keeps every digit it has (JSON.parse would turn
+  // 12345678901234567890 into 12345678901234567000 and 1.0 into 1 - on both
+  // sides of a comparison, hiding the difference). Strings get the standard
+  // escaping. Throws on anything that is not valid JSON.
+  function formatJson(text) {
+    const n = text.length;
+    let i = 0;
+    const fail = () => { throw new SyntaxError('Invalid JSON at position ' + i); };
+    const skip = () => { for (let c; i < n && ((c = text.charCodeAt(i)) === 32 || c === 10 || c === 13 || c === 9);) i++; };
+    const NUMBER = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
+    const STRING = /"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/y;
+    const string = () => {
+      STRING.lastIndex = i;
+      const m = STRING.exec(text);
+      if (!m) fail();
+      i = STRING.lastIndex;
+      return JSON.parse(m[0]);
+    };
+    const value = (indent) => {
+      skip();
+      const c = text[i], inner = indent + '  ';
+      if (c === '{') {
+        i++;
+        const members = new Map();   // a key given twice: the last one counts, as everywhere else
+        skip();
+        if (text[i] === '}') { i++; return '{}'; }
+        for (;;) {
+          skip();
+          const key = string();
+          skip();
+          if (text[i] !== ':') fail();
+          i++;
+          members.set(key, value(inner));
+          skip();
+          if (text[i] === ',') { i++; continue; }
+          if (text[i] === '}') { i++; break; }
+          fail();
+        }
+        return '{\n' + Array.from(members.keys()).sort().map((k) => inner + JSON.stringify(k) + ': ' + members.get(k)).join(',\n') + '\n' + indent + '}';
+      }
+      if (c === '[') {
+        i++;
+        const items = [];
+        skip();
+        if (text[i] === ']') { i++; return '[]'; }
+        for (;;) {
+          items.push(inner + value(inner));
+          skip();
+          if (text[i] === ',') { i++; continue; }
+          if (text[i] === ']') { i++; break; }
+          fail();
+        }
+        return '[\n' + items.join(',\n') + '\n' + indent + ']';
+      }
+      if (c === '"') return JSON.stringify(string());
+      for (const word of ['true', 'false', 'null']) if (text.startsWith(word, i)) { i += word.length; return word; }
+      NUMBER.lastIndex = i;
+      const m = NUMBER.exec(text);
+      if (!m) fail();
+      i = NUMBER.lastIndex;
+      return m[0];
+    };
+    const out = value('');
+    skip();
+    if (i !== n) fail();
+    return out + '\n';
   }
 
   const transforms = {
@@ -2071,7 +2198,7 @@ const DiffEngine = (() => {
       const seen = new Set();
       return joinLines(s.lines.filter((x) => (seen.has(x) ? false : (seen.add(x), true))), s.eolChars, s.finalNewline);
     },
-    formatJson: (t) => JSON.stringify(sortKeysDeep(JSON.parse(t)), null, 2) + '\n',   // throws on invalid JSON
+    formatJson,   // throws on invalid JSON
   };
 
   return {

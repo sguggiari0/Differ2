@@ -10,7 +10,7 @@
 const DECOR_CLASS = ['', ' d-del', ' d-add', ' d-del d-full', ' d-add d-full'];
 
 class CodePane {
-  // opts: { placeholder, onInput(text), onScroll(), onCaret(), onFocus() }
+  // opts: { placeholder, onInput(text), onScroll(), onCaret() }
   constructor(opts) {
     this.opts = opts || {};
     this.lines = [''];
@@ -35,7 +35,6 @@ class CodePane {
     this.ta.addEventListener('input', () => this._onInput());
     this.ta.addEventListener('keydown', (e) => this._onKey(e));
     this.ta.addEventListener('scroll', () => { if (this.ta.scrollTop || this.ta.scrollLeft) { this.ta.scrollTop = 0; this.ta.scrollLeft = 0; } });
-    this.ta.addEventListener('focus', () => { if (this.opts.onFocus) this.opts.onFocus(); });
     const caret = () => { if (this.opts.onCaret) this.opts.onCaret(); };
     this.ta.addEventListener('keyup', caret);
     this.ta.addEventListener('mouseup', caret);
@@ -49,14 +48,18 @@ class CodePane {
 
   get text() { return this.dormant ? this._text : this.ta.value; }
 
-  // Replaces the content. With undoable=true the change goes through the
-  // browser's edit pipeline so Ctrl+Z brings the old text back.
+  // Replaces the content. o.keepScroll: stay where the view is; o.keepCaret:
+  // put the caret back on the line and column it was on (the text was changed
+  // by the program around it, e.g. a change merged from the other side).
   setText(text, o) {
     o = o || {};
-    if (o.undoable && !this.dormant && text.length < 300000 && this.ta.value.length < 300000) {
-      this.ta.focus();
-      this.ta.select();
-      if (document.execCommand('insertText', false, text)) { this.ta.setSelectionRange(0, 0); return; }
+    let caret = null;
+    if (o.keepCaret && !this.dormant && document.activeElement === this.ta) {
+      const v = this.ta.value, at = this.ta.selectionStart;
+      const lineStart = v.lastIndexOf('\n', at - 1) + 1;
+      let line = 0;
+      for (let p = v.indexOf('\n'); p !== -1 && p < at; p = v.indexOf('\n', p + 1)) line++;
+      caret = { line, col: at - lineStart };
     }
     this.lines = text.split('\n');
     this.decor = null;
@@ -69,6 +72,13 @@ class CodePane {
     this.ta.value = this.dormant ? '' : text;
     this._renderAll();
     if (!o.keepScroll) { this.scroll.scrollTop = 0; this.scroll.scrollLeft = 0; }
+    if (caret && !this.dormant) {
+      const line = Math.min(caret.line, this.lines.length - 1);
+      let p = 0;
+      for (let i = 0; i < line; i++) p += this.lines[i].length + 1;
+      p += Math.min(caret.col, this.lines[line].length);
+      this.ta.setSelectionRange(p, p);
+    }
   }
 
   setWrap(on) {
@@ -78,10 +88,29 @@ class CodePane {
   }
 
   // decor: { cls: Uint8Array (per line: 0 none, 1 del, 2 add, 3 del full, 4 add full),
-  //          inline(i) -> ranges|null, tokens(i) -> tokens|null, cur: [from, to] | null }
+  //          inline(i) -> ranges|null, tokens(i) -> tokens|null, cur: [from, to] | null,
+  //          state(i) -> what the syntax colours of line i depend on besides its text }
   setDecor(decor) {
+    const first = !this.decor;
     this.decor = decor;
-    this._renderAll(true);
+    if (first || this.virtual || this.lineEls.length !== this.lines.length) { this._renderAll(true); return; }
+    // The comparison follows the typing: only the lines whose look has changed are drawn again.
+    for (let i = 0; i < this.lines.length; i++) {
+      const el = this.lineEls[i];
+      if (el.look === this._look(i)) continue;
+      const fresh = this._lineEl(i);
+      el.replaceWith(fresh);
+      this.lineEls[i] = fresh;
+    }
+  }
+
+  // Everything the drawing of line i depends on apart from its text (a line whose text changes is drawn anew anyway).
+  _look(i) {
+    const d = this.decor;
+    if (!d) return '';
+    const c = d.cls ? d.cls[i] | 0 : 0;
+    const ranges = d.inline && (c === 1 || c === 2) ? d.inline(i) : null;
+    return c + (d.cur && i >= d.cur[0] && i < d.cur[1] ? 'c' : '') + '|' + (d.state ? d.state(i) : '') + '|' + (ranges ? Array.prototype.join.call(ranges, ',') : '');
   }
 
   focus() { if (!this.dormant) this.ta.focus({ preventScroll: true }); }
@@ -136,13 +165,6 @@ class CodePane {
     while ((p = v.indexOf('\n', p + 1)) !== -1 && p < end) n++;
     return n;
   }
-  setCaretLine(i) {
-    let p = 0;
-    const v = this.ta.value;
-    for (let k = 0; k < i; k++) { const q = v.indexOf('\n', p); if (q === -1) break; p = q + 1; }
-    this.ta.setSelectionRange(p, p);
-  }
-
   // ---- internals
   _onKey(e) {
     if (e.key === 'Tab' && !e.ctrlKey && !e.altKey && !e.metaKey) {
@@ -204,6 +226,7 @@ class CodePane {
     }
     el.className = cls;
     el.dataset.n = i + 1;
+    el.look = plain ? null : this._look(i);   // (null: typed just now, drawn without colours until the comparison catches up)
     fillCode(el, this.lines[i], ranges, toks, false);
     return el;
   }
@@ -238,7 +261,9 @@ class CodePane {
     const lines = this.lines;
     for (let i = 0; i < lines.length; i++) if (lines[i].length > maxLen) maxLen = lines[i].length;
     this.inner.style.height = (lines.length * Metrics.lh + 32) + 'px';
-    this.inner.style.minWidth = Math.ceil(Math.min(maxLen, 20000) * Metrics.chW * 1.02 + 120) + 'px';
+    // an estimate from the longest line; _renderWindow widens it when what is on screen needs more (tabs, wide characters)
+    this._minW = Math.ceil(Math.min(maxLen, 20000) * Metrics.chW * 1.02 + 120);
+    this.inner.style.minWidth = this._minW + 'px';
   }
 
   _scheduleWindow() {
@@ -258,6 +283,8 @@ class CodePane {
     const frag = document.createDocumentFragment();
     for (let i = from; i < to; i++) frag.append(this._lineEl(i));
     this.back.append(frag);
+    const need = this.back.scrollWidth + 24;
+    if (need > this._minW) { this._minW = need; this.inner.style.minWidth = need + 'px'; }
   }
 }
 CodePane.FULL_LIMIT = 5000;
