@@ -1,10 +1,12 @@
-// Build helper: bundle the UI files into one LZMS-compressed archive that the
-// host embeds as a resource.
+// Build helper: bundle the UI files into one archive that the host embeds as a
+// resource.
 //   pack <out.pak> <ui-dir> <file> [file...]
-// Layout: "DPK1" u32 rawSize, then compressed { u32 count, { u16 nameLen, name, u32 size, data }* }
+// Layout: "DPK0" u32 size, then { u32 count, { u16 nameLen, name, u32 size, data }* }
+// The files are stored as they are, readable in the executable. They used to
+// be compressed, which saved 280 KB - and made the program look like a packed
+// executable to antivirus heuristics: an opaque block it unpacks when it starts.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <compressapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,20 +47,13 @@ int main(int argc, char** argv) {
     free(data);
   }
 
-  COMPRESSOR_HANDLE ch = NULL;
-  if (!CreateCompressor(COMPRESS_ALGORITHM_LZMS, NULL, &ch)) { fprintf(stderr, "pack: CreateCompressor failed\n"); return 1; }
-  SIZE_T outCap = len + 65536, outLen = 0;
-  unsigned char* out = (unsigned char*)malloc(outCap);
-  if (!Compress(ch, raw, len, out, outCap, &outLen)) { fprintf(stderr, "pack: Compress failed (%lu)\n", GetLastError()); return 1; }
-  CloseCompressor(ch);
-
   FILE* f = fopen(argv[1], "wb");
   if (!f) { fprintf(stderr, "pack: cannot write %s\n", argv[1]); return 1; }
   unsigned rawSize = (unsigned)len;
-  fwrite("DPK1", 1, 4, f);
+  fwrite("DPK0", 1, 4, f);
   fwrite(&rawSize, 4, 1, f);
-  fwrite(out, 1, outLen, f);
+  fwrite(raw, 1, len, f);
   fclose(f);
-  printf("pack: %u files, %u -> %u bytes\n", count, rawSize, (unsigned)outLen + 8);
+  printf("pack: %u files, %u bytes\n", count, rawSize + 8);
   return 0;
 }

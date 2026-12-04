@@ -23,7 +23,6 @@
 #include <shlwapi.h>
 #include <dwmapi.h>
 #include <objbase.h>
-#include <compressapi.h>
 
 #include <functional>
 #include <string>
@@ -481,23 +480,11 @@ void loadAssets() {
   HGLOBAL hg = LoadResource(g_inst, res);
   const BYTE* p = static_cast<const BYTE*>(LockResource(hg));
   DWORD size = SizeofResource(g_inst, res);
-  if (!p || size < 8 || memcmp(p, "DPK1", 4) != 0) return;
+  if (!p || size < 8 || memcmp(p, "DPK0", 4) != 0) return;
   DWORD rawSize;
   memcpy(&rawSize, p + 4, 4);
-  g_assetBlob.resize(rawSize);
-  using CreateFn = BOOL(WINAPI*)(DWORD, void*, DECOMPRESSOR_HANDLE*);
-  using DecompressFn = BOOL(WINAPI*)(DECOMPRESSOR_HANDLE, LPCVOID, SIZE_T, PVOID, SIZE_T, PSIZE_T);
-  using CloseFn = BOOL(WINAPI*)(DECOMPRESSOR_HANDLE);
-  auto createDecompressor = sysProc<CreateFn>(L"cabinet.dll", "CreateDecompressor");
-  auto decompress = sysProc<DecompressFn>(L"cabinet.dll", "Decompress");
-  auto closeDecompressor = sysProc<CloseFn>(L"cabinet.dll", "CloseDecompressor");
-  if (!createDecompressor || !decompress || !closeDecompressor) return;
-  DECOMPRESSOR_HANDLE dh = nullptr;
-  if (!createDecompressor(COMPRESS_ALGORITHM_LZMS, nullptr, &dh)) return;
-  SIZE_T got = 0;
-  BOOL ok = decompress(dh, p + 8, size - 8, g_assetBlob.data(), rawSize, &got);
-  closeDecompressor(dh);
-  if (!ok || got != rawSize) { g_assetBlob.clear(); return; }
+  if (rawSize != size - 8) return;
+  g_assetBlob.assign(p + 8, p + size);   // stored as they are (see tools/pack.c)
 
   const BYTE* q = g_assetBlob.data();
   const BYTE* end = q + rawSize;

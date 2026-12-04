@@ -2,7 +2,7 @@
 
 A fast, private text and code comparison and three-way merge tool for Windows.
 
-One executable of about 320 KB. No installer, no account, no telemetry, no
+One executable of about 640 KB. No installer, no account, no telemetry, no
 network access. Your files never leave your computer.
 
 **[Download the latest release](https://github.com/sguggiari0/Differ2/releases/latest)** ·
@@ -28,8 +28,24 @@ network access. Your files never leave your computer.
 Requires Windows 10 or 11 (x64) with the Microsoft Edge WebView2 Runtime, which
 is part of Windows 11 and present on practically every current Windows 10 PC.
 
-Windows may show a SmartScreen notice the first time, because the executable
-is not code-signed. Each release lists the SHA-256 of its `Differ.exe`.
+Each release lists the SHA-256 of its `Differ.exe`.
+
+### If Windows or your antivirus objects
+
+The executable is not code-signed, and almost nobody has run it yet. That is
+all some protection software needs:
+
+- **SmartScreen** ("Windows protected your PC"): choose *More info*, then *Run anyway*.
+- **An antivirus removes the file** as a suspected threat with a generic name
+  (names ending in `!ml`, "Wacatac", "suspicious", ...). Such names come from a
+  statistical guess about small unsigned programs, not from anything found in
+  the file. You can restore it from the antivirus' quarantine and allow it,
+  report it as a false positive (for Microsoft Defender:
+  <https://www.microsoft.com/wdsi/filesubmission>, "Software developer" or
+  "Home customer", *incorrectly detected*), or build it yourself, which takes
+  one command (see [Building](#building)) and gives a file your machine made.
+- Everything the program consists of is in this repository, and the user
+  interface is stored in the executable as plain, readable text.
 
 ## What it does
 
@@ -238,8 +254,11 @@ Development: `dist\Differ.exe --dev-ui ui` serves the UI from the `ui` folder
 ## Notes on the design
 
 - The UI is HTML/CSS/JS rendered by the system WebView2, which keeps the
-  executable tiny. The loader normally shipped as `WebView2Loader.dll` is
-  implemented in `main.cpp`, so the app really is a single file.
+  executable small. The loader normally shipped as `WebView2Loader.dll` is
+  implemented in `main.cpp`, so the app really is a single file. The UI files
+  are stored in it uncompressed: compressing them saved 280 KB, but a program
+  that unpacks an opaque block when it starts is what antivirus heuristics
+  take for packed malware.
 - Comparisons run in a Web Worker; the window stays responsive on large
   inputs. One comparison runs at a time, the tab in front first.
 - Line diff algorithms: Myers' O(ND) in linear space, Patience and Histogram,

@@ -18,9 +18,11 @@ BEGIN
   BEGIN
     BLOCK "040904b0"
     BEGIN
-      VALUE "FileDescription", "Differ"
+      VALUE "CompanyName", "Differ (open source)"
+      VALUE "FileDescription", "Differ - text and code comparison"
       VALUE "FileVersion", APP_VERSION
       VALUE "InternalName", "Differ"
+      VALUE "LegalCopyright", "https://github.com/sguggiari0/Differ2"
       VALUE "OriginalFilename", "Differ.exe"
       VALUE "ProductName", "Differ"
       VALUE "ProductVersion", APP_VERSION

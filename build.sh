@@ -12,7 +12,7 @@ UI_FILES="index.html boot.js app.css diff.js highlight.js core.js editor.js diff
 
 # --- build helpers
 if [ ! -f build/pack.exe ] || [ tools/pack.c -nt build/pack.exe ]; then
-  gcc -O2 -o build/pack.exe tools/pack.c -lcabinet
+  gcc -O2 -o build/pack.exe tools/pack.c
 fi
 if [ ! -f build/mkicon.exe ] || [ tools/mkicon.c -nt build/mkicon.exe ]; then
   gcc -O2 -o build/mkicon.exe tools/mkicon.c -lgdiplus -lole32 -luuid
@@ -37,7 +37,7 @@ g++ -std=c++17 -Os -municode -mwindows \
 
 # Only DLLs on Windows' "known DLLs" list (always loaded from System32) may be
 # imports: anything else would be looked up next to the exe first. main.cpp
-# loads dwmapi.dll and cabinet.dll from System32 by hand for that reason.
+# loads dwmapi.dll from System32 by hand for that reason.
 if objdump -p "$OUT" | grep "DLL Name" | grep -viE "ADVAPI32|GDI32|KERNEL32|SHELL32|SHLWAPI|USER32|ole32|OLEAUT32|api-ms-win-crt-" ; then
   echo "error: $OUT imports the DLL(s) above, which Windows would load from the folder of the exe"; exit 1
 fi

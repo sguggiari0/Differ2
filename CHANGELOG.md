@@ -1,5 +1,13 @@
 # Changes
 
+## 1.3.1
+
+- Some antivirus programs removed `Differ.exe` as a suspected threat. The user
+  interface is now stored in the executable as plain text instead of a
+  compressed block that was unpacked at start-up (the look of a packed
+  program), the decompression library is no longer loaded, and the file
+  carries complete version information. The executable is 640 KB instead of 320 KB.
+
 ## 1.3.0
 
 Tests
